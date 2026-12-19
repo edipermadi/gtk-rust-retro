@@ -1,4 +1,5 @@
 use retro_common::mos6502 as cpu;
+mod colour;
 mod kim;
 mod loader;
 mod riot;
@@ -8,6 +9,7 @@ use glib::translate::IntoGlib;
 use gtk::prelude::*;
 use gtk::{cairo, gdk, gio, glib};
 use kim::{KEY_AD, KEY_DA, KEY_GO, KEY_PC, KEY_PLUS, Key, Kim};
+use retro_common::asm6502::Tok;
 use retro_common::tour::{self, Step, Target, Tour};
 use retro_common::{asm6502, debug};
 use std::cell::{Cell, RefCell};
@@ -36,6 +38,7 @@ const CSS: &str = r#"
     padding: 4px 6px;
 }
 .kim-code label { color: #d8e8d8; }
+.kim-code .code-pane:focus > .code-list { box-shadow: inset 0 0 0 2px #4f7fb5; }
 .kim-code .error { color: #ff9a8a; }
 .kim-tty textview, .kim-tty textview text {
     background: #f4f0e0; color: #202020; font-family: monospace; font-size: 13px;
@@ -74,6 +77,8 @@ struct State {
     view: (u16, u16),
     /// Where the line assembler puts the next instruction.
     asm_at: u16,
+    /// The instruction picked in the code panel, by click or arrow keys.
+    cursor: Option<u16>,
 }
 
 impl State {
@@ -203,6 +208,7 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
         follow: true,
         view: (0x0200, 0x0200),
         asm_at: 0x0200,
+        cursor: None,
     };
     if let Some(p) = &cfg.program {
         let (path, addr) = loader::split_address(p);
@@ -432,7 +438,16 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
     let code_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
     code_box.add_css_class("kim-code");
     code_box.append(&view_row);
-    code_box.append(&code_view);
+    // The listing takes clicks and the arrow keys, so it sits in a box that
+    // can hold the keyboard focus (a plain label can't).
+    let code_pane = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    code_pane.add_css_class("code-pane");
+    code_pane.set_focusable(true);
+    code_pane.set_tooltip_text(Some(
+        "Click a line, then \u{2191} \u{2193} PgUp PgDn to move, Enter to edit it, Home or Esc to follow the PC",
+    ));
+    code_pane.append(&code_view);
+    code_box.append(&code_pane);
     code_box.append(&asm_label);
     code_box.append(&asm_entry);
     code_box.append(&asm_msg);
@@ -443,7 +458,13 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
     }
     {
         let state = state.clone();
-        follow.connect_toggled(move |b| state.borrow_mut().follow = b.is_active());
+        follow.connect_toggled(move |b| {
+            let mut st = state.borrow_mut();
+            st.follow = b.is_active();
+            if st.follow {
+                st.cursor = None;
+            }
+        });
     }
     {
         let (state, follow) = (state.clone(), follow.clone());
@@ -456,11 +477,14 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
             follow.set_active(false);
             let mut st = state.borrow_mut();
             st.view = (a, a);
-            st.asm_at = a;
+            set_cursor(&mut st, a);
         });
     }
+    // Set when Enter in the listing opened an instruction for editing.
+    let editing = Rc::new(Cell::new(false));
     {
         let (state, asm_msg) = (state.clone(), asm_msg.clone());
+        let (editing, code_pane) = (editing.clone(), code_pane.clone());
         asm_entry.connect_activate(move |e| {
             let r = assemble_into(&mut state.borrow_mut(), e.text().trim());
             match r {
@@ -468,6 +492,13 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
                     asm_msg.remove_css_class("error");
                     asm_msg.set_text(line.trim_end());
                     e.set_text("");
+                    if editing.take() {
+                        let mut st = state.borrow_mut();
+                        let next = st.asm_at;
+                        set_cursor(&mut st, next);
+                        drop(st);
+                        code_pane.grab_focus();
+                    }
                 }
                 Err(err) => {
                     asm_msg.add_css_class("error");
@@ -475,6 +506,77 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
                 }
             }
         });
+    }
+
+    // What a click or key in the listing does; the debug port's `code`
+    // command goes through here too.
+    let code_act: Rc<dyn Fn(CodeAct)> = {
+        let (state, follow, asm_entry) = (state.clone(), follow.clone(), asm_entry.clone());
+        let editing = editing.clone();
+        Rc::new(move |a: CodeAct| {
+            let (following, edit) = {
+                let mut st = state.borrow_mut();
+                let edit = code_action(&mut st, a);
+                (st.follow, edit)
+            };
+            // the toggled handler borrows the state: it's free again here
+            if follow.is_active() != following {
+                follow.set_active(following);
+            }
+            if let Some(text) = edit {
+                editing.set(true);
+                asm_entry.set_text(&text);
+                asm_entry.grab_focus();
+                asm_entry.select_region(0, -1);
+            }
+        })
+    };
+    {
+        let click = gtk::GestureClick::new();
+        let (act, pane, label) = (code_act.clone(), code_pane.clone(), code_view.clone());
+        click.connect_pressed(move |_, _, x, y| {
+            pane.grab_focus();
+            let Some(p) =
+                pane.compute_point(&label, &gtk::graphene::Point::new(x as f32, y as f32))
+            else {
+                return;
+            };
+            let (_, top) = label.layout_offsets();
+            let (_, height) = label.layout().pixel_size();
+            let lines = label.text().lines().count();
+            if let Some(i) = line_at(p.y() as f64 - top as f64, height as f64, lines) {
+                act(CodeAct::Line(i));
+            }
+        });
+        code_pane.add_controller(click);
+    }
+    {
+        let keys = gtk::EventControllerKey::new();
+        let (act, window) = (code_act.clone(), window.clone());
+        keys.connect_key_pressed(move |_, keyval, _, mods| {
+            use gdk::Key as K;
+            if mods.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK) {
+                return glib::Propagation::Proceed;
+            }
+            let a = match keyval {
+                K::Up | K::KP_Up => CodeAct::Up,
+                K::Down | K::KP_Down => CodeAct::Down,
+                K::Page_Up | K::KP_Page_Up => CodeAct::PageUp,
+                K::Page_Down | K::KP_Page_Down => CodeAct::PageDown,
+                K::Home | K::KP_Home => CodeAct::Follow,
+                K::Return | K::KP_Enter => CodeAct::Edit,
+                K::Escape => {
+                    act(CodeAct::Follow);
+                    gtk::prelude::GtkWindowExt::set_focus(&window, None::<&gtk::Widget>);
+                    return glib::Propagation::Stop;
+                }
+                // everything else still works the keypad
+                _ => return glib::Propagation::Proceed,
+            };
+            act(a);
+            glib::Propagation::Stop
+        });
+        code_pane.add_controller(keys);
     }
 
     let left = gtk::Box::new(gtk::Orientation::Vertical, 18);
@@ -577,7 +679,9 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
                 "Code panel",
                 "The Code button opens this panel. It disassembles the program around \
                  the PC as it runs, with > on the current instruction. Below it, type \
-                 an instruction such as LDA #$01 and press Enter to store it in memory.",
+                 an instruction such as LDA #$01 and press Enter to store it in memory. \
+                 Click a line to put a cursor on it: the arrow keys move it, Enter \
+                 edits that instruction, and Home goes back to the PC.",
                 area(&[code_box.upcast_ref()]),
             )
             .on_enter({
@@ -764,9 +868,9 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
             }
             if code_box.is_visible() {
                 let start = code_view_start(&mut st);
-                let text = disasm_text(&st, start, CODE_LINES);
-                if code_view.text() != text {
-                    code_view.set_text(&text);
+                let markup = disasm_markup(&st, start, CODE_LINES);
+                if code_view.label() != markup {
+                    code_view.set_markup(&markup);
                 }
                 let label = format!("Assemble at {:04X}:", st.asm_at);
                 if asm_label.text() != label {
@@ -787,6 +891,7 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
         let (sst, tty_view) = (sst.clone(), tty_view.clone());
         let (code_btn, tty_btn) = (code_btn.clone(), tty_btn.clone());
         let tour = tour.clone();
+        let code_act = code_act.clone();
         let windows = vec![("main", window.clone().upcast::<gtk::Window>())];
         let r = debug::serve(port, windows, DEBUG_HELP, move |c| {
             if c.name == "turbo" {
@@ -795,6 +900,36 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
                 return Ok(String::new());
             }
             match c.name.as_str() {
+                "code" => {
+                    let a = match c.args.first().map(|a| a.to_ascii_lowercase()).as_deref() {
+                        None => None,
+                        Some("up") => Some(CodeAct::Up),
+                        Some("down") => Some(CodeAct::Down),
+                        Some("pgup") => Some(CodeAct::PageUp),
+                        Some("pgdn") => Some(CodeAct::PageDown),
+                        Some("home") => Some(CodeAct::Follow),
+                        Some("enter") => Some(CodeAct::Edit),
+                        Some("line") => {
+                            let n = c.args.get(1).ok_or("code line N (0 is the top line)")?;
+                            Some(CodeAct::Line(
+                                n.parse().map_err(|_| format!("bad line {n}"))?,
+                            ))
+                        }
+                        Some(a) => {
+                            return Err(format!(
+                                "code up|down|pgup|pgdn|home|enter|line N, not {a}"
+                            ));
+                        }
+                    };
+                    if let Some(a) = a {
+                        code_act(a);
+                    }
+                    let st = state.borrow();
+                    return Ok(match st.cursor {
+                        Some(c) => format!("cursor {c:04X}, view from {:04X}", st.view.0),
+                        None => "following the PC".into(),
+                    });
+                }
                 "tour" => {
                     match c.args.first().map(|a| a.to_ascii_lowercase()).as_deref() {
                         Some("start") => tour.start(),
@@ -989,6 +1124,8 @@ disasm [ADDR] [N]        N instructions (default 16) from ADDR (default: the
 asm [ADDR:] INSTRUCTION  assemble one line, at ADDR or after the last one
 show code|tty on|off     show or hide a side panel
 tour [start|next|back|close]  run the UI tour, or say which step is shown
+code [up|down|pgup|pgdn|home|enter|line N]  move the code panel's cursor as
+                         its keys and clicks do; say where it is
 load PATH[@ADDR]         load a program (.asm source is assembled)
 turbo on|off             run 25x faster";
 
@@ -1174,6 +1311,153 @@ fn disasm_text(st: &State, start: u16, n: usize) -> String {
     out
 }
 
+/// The same, coloured, for the Code panel, with the cursor's line lit.
+fn disasm_markup(st: &State, start: u16, n: usize) -> String {
+    disasm_text(st, start, n)
+        .lines()
+        .map(|l| {
+            let addr = l.get(1..5).and_then(|a| u16::from_str_radix(a, 16).ok());
+            let picked = addr.is_some() && addr == st.cursor;
+            colour::markup(l, l.starts_with('>'), picked)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Something done in the code panel's listing.
+#[derive(Clone, Copy, Debug)]
+enum CodeAct {
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    /// Drop the cursor and follow the PC again.
+    Follow,
+    /// Edit the instruction under the cursor.
+    Edit,
+    /// A click on this line, counting from 0 at the top.
+    Line(usize),
+}
+
+/// Do `a`. For [`CodeAct::Edit`], returns the instruction's text for the
+/// line assembler.
+fn code_action(st: &mut State, a: CodeAct) -> Option<String> {
+    // the keys start from the line at the PC
+    if st.cursor.is_none()
+        && matches!(
+            a,
+            CodeAct::Up | CodeAct::Down | CodeAct::PageUp | CodeAct::PageDown
+        )
+    {
+        let start = code_view_start(st);
+        let f = code_focus(st);
+        let shown = disasm_lines(st, start, CODE_LINES);
+        let at = shown.iter().find(|l| l.addr == f).map_or(start, |l| l.addr);
+        set_cursor(st, at);
+    }
+    let page = CODE_LINES as i32 - 1;
+    match a {
+        CodeAct::Up => move_cursor(st, -1),
+        CodeAct::Down => move_cursor(st, 1),
+        CodeAct::PageUp => move_cursor(st, -page),
+        CodeAct::PageDown => move_cursor(st, page),
+        CodeAct::Follow => {
+            st.cursor = None;
+            st.follow = true;
+        }
+        CodeAct::Edit => {
+            let c = st.cursor?;
+            st.asm_at = c;
+            return Some(disasm_lines(st, c, 1)[0].text.clone());
+        }
+        CodeAct::Line(i) => {
+            if let Some(l) = disasm_lines(st, st.view.0, CODE_LINES).get(i) {
+                let a = l.addr;
+                set_cursor(st, a);
+            }
+        }
+    }
+    None
+}
+
+/// Which line a click `y` pixels below the top of the text falls on.
+fn line_at(y: f64, height: f64, lines: usize) -> Option<usize> {
+    if lines == 0 || y < 0.0 || y >= height {
+        return None;
+    }
+    Some(((y / (height / lines as f64)) as usize).min(lines - 1))
+}
+
+fn next_instr(st: &State, addr: u16) -> u16 {
+    addr.wrapping_add(disasm_lines(st, addr, 1)[0].bytes.len() as u16)
+}
+
+/// The instruction before `addr`. Instructions are 1 to 3 bytes long, so
+/// going back is a guess: use the line above if it's shown, or else
+/// disassemble from a little earlier and keep the start that lines up
+/// with `addr` (code soon falls into step, whatever the start).
+fn prev_instr(st: &State, addr: u16) -> u16 {
+    let shown = disasm_lines(st, st.view.0, CODE_LINES);
+    if let Some(i) = shown.iter().position(|l| l.addr == addr)
+        && i > 0
+    {
+        return shown[i - 1].addr;
+    }
+    for back in (1..=24u16).rev() {
+        let mut p = addr.wrapping_sub(back);
+        let mut last = p;
+        let mut walked = 0;
+        while walked < back {
+            last = p;
+            let n = next_instr(st, p).wrapping_sub(p);
+            p = p.wrapping_add(n);
+            walked += n;
+        }
+        if walked == back {
+            return last;
+        }
+    }
+    addr.wrapping_sub(1)
+}
+
+fn move_cursor(st: &mut State, by: i32) {
+    let Some(mut c) = st.cursor else { return };
+    for _ in 0..by.unsigned_abs() {
+        c = if by > 0 {
+            next_instr(st, c)
+        } else {
+            prev_instr(st, c)
+        };
+    }
+    set_cursor(st, c);
+}
+
+/// Put the cursor on `addr`, stop following the PC, and scroll so the
+/// line is shown: down a few lines if it's just below, otherwise to the
+/// top.
+fn set_cursor(st: &mut State, addr: u16) {
+    st.cursor = Some(addr);
+    st.follow = false;
+    st.asm_at = addr;
+    let shows = |st: &State, start| {
+        disasm_lines(st, start, CODE_LINES)
+            .iter()
+            .any(|l| l.addr == addr)
+    };
+    if shows(st, st.view.0) {
+        return;
+    }
+    let mut start = st.view.0;
+    for _ in 0..CODE_LINES {
+        start = next_instr(st, start);
+        if shows(st, start) {
+            st.view = (start, start);
+            return;
+        }
+    }
+    st.view = (addr, addr);
+}
+
 /// The line assembler: `[ADDR:] INSTRUCTION`. Stores the bytes and
 /// returns the disassembled result.
 fn assemble_into(st: &mut State, text: &str) -> Result<String, String> {
@@ -1220,11 +1504,25 @@ fn cli_assemble(src: &std::path::Path, out: Option<&std::path::Path>) -> Result<
             .collect::<Vec<_>>()
             .join("\n")
     })?;
-    print!("{}", a.listing);
+    let tty = colour::terminal();
+    for l in a.listing.lines() {
+        match tty {
+            true => println!("{}", colour::ansi_line(l, colour::LISTING_SRC)),
+            false => println!("{l}"),
+        }
+    }
     if !a.symbols.is_empty() {
         println!("\nSymbols:");
         for (n, v) in &a.symbols {
-            println!("  {n:<12} {v:04X}");
+            let (n, v) = (format!("{n:<12}"), format!("{v:04X}"));
+            match tty {
+                true => println!(
+                    "  {} {}",
+                    colour::ansi_piece(Tok::Label, &n),
+                    colour::ansi_piece(Tok::Address, &v)
+                ),
+                false => println!("  {n} {v}"),
+            }
         }
     }
     println!(
@@ -1272,16 +1570,22 @@ fn cli_disassemble(arg: &str) -> Result<(), String> {
     }
     let mut names = symbols::Names::default();
     names.set_program(&labels);
+    let tty = colour::terminal();
+    // the source starts at column `src`
+    let say = |line: &str, src: usize| match tty {
+        true => println!("{}", colour::ansi_line(line, src)),
+        false => println!("{line}"),
+    };
     for (a, d) in &records {
         let end = *a as u32 + d.len() as u32;
-        println!("; {:04X}-{:04X}", a, end - 1);
+        say(&format!("; {:04X}-{:04X}", a, end - 1), 0);
         let mut pc = *a as u32;
         while pc < end {
             if let Some(n) = labels.iter().find(|(_, v)| **v as u32 == pc).map(|l| l.0) {
-                println!("{n}:");
+                say(&format!("{n}:"), 0);
             }
             let l = asm6502::disassemble(&mut |x| mem[x as usize], pc as u16, &|x| names.name(x));
-            println!("{}", l.format());
+            say(&l.format(), colour::LISTING_SRC);
             pc += l.bytes.len() as u32;
         }
     }
@@ -1309,6 +1613,7 @@ mod tests {
             follow: true,
             view: (0x0200, 0x0200),
             asm_at: 0x0200,
+            cursor: None,
         }
     }
 
@@ -1335,6 +1640,98 @@ mod tests {
         );
         assert_eq!(st.kim.bus.peek(0x303), 0xD0);
         assert_eq!(st.asm_at, 0x308);
+    }
+
+    fn counter() -> State {
+        let mut st = state();
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/counter.asm");
+        let r = loader::load_program(&mut st.kim, &p, None);
+        loaded(&mut st, r, "");
+        code_view_start(&mut st);
+        st
+    }
+
+    #[test]
+    fn clicking_and_moving_the_cursor() {
+        let mut st = counter();
+        // counter: 0200 CLD, 0201 LDA #0, 0203 STA, 0205 STA, 0207 STA, 0209 LDA #
+        code_action(&mut st, CodeAct::Line(2));
+        assert_eq!(st.cursor, Some(0x0203));
+        assert!(!st.follow);
+        assert_eq!(st.asm_at, 0x0203);
+        code_action(&mut st, CodeAct::Down);
+        code_action(&mut st, CodeAct::Down);
+        assert_eq!(st.cursor, Some(0x0207));
+        for want in [0x0205, 0x0203, 0x0201, 0x0200] {
+            code_action(&mut st, CodeAct::Up);
+            assert_eq!(st.cursor, Some(want));
+        }
+        assert_eq!(st.view.0, 0x0200);
+        // above the top: the view follows, and lines up on whole instructions
+        code_action(&mut st, CodeAct::Up);
+        assert_eq!(st.cursor, Some(0x01FF));
+        assert_eq!(st.view.0, 0x01FF);
+        // the picked line is lit, the PC's has its marker
+        let m = disasm_markup(&st, st.view.0, 3);
+        assert!(m.lines().next().unwrap().contains("#2f4a6e"), "{m}");
+        // a page down and back
+        code_action(&mut st, CodeAct::Line(1));
+        assert_eq!(st.cursor, Some(0x0200));
+        code_action(&mut st, CodeAct::PageDown);
+        let down = st.cursor.unwrap();
+        assert!(down > 0x0228, "{down:04X}");
+        let shown = disasm_lines(&st, st.view.0, CODE_LINES);
+        assert!(shown.iter().any(|l| l.addr == down));
+        assert_eq!(
+            shown.last().unwrap().addr,
+            down,
+            "a page down shows the cursor at the bottom"
+        );
+        code_action(&mut st, CodeAct::PageUp);
+        assert_eq!(st.cursor, Some(0x0200));
+        // Enter: the instruction, ready for the line assembler
+        assert_eq!(st.view.0, 0x0200);
+        code_action(&mut st, CodeAct::Line(1));
+        assert_eq!(
+            code_action(&mut st, CodeAct::Edit).as_deref(),
+            Some("LDA #$00")
+        );
+        assert_eq!(st.asm_at, 0x0201);
+        assemble_into(&mut st, "LDA #$05").unwrap();
+        assert_eq!(st.kim.bus.peek(0x0202), 0x05);
+        // Home: back to following
+        code_action(&mut st, CodeAct::Follow);
+        assert!(st.follow && st.cursor.is_none());
+    }
+
+    #[test]
+    fn keys_start_from_the_pc() {
+        let mut st = counter();
+        code_action(&mut st, CodeAct::Down);
+        assert_eq!(st.cursor, Some(0x0201));
+    }
+
+    #[test]
+    fn going_up_through_code_not_shown() {
+        let mut st = counter();
+        // jump the view away, then put the cursor on 0216 (LDA INH)
+        st.view = (0x0300, 0x0300);
+        set_cursor(&mut st, 0x0216);
+        assert_eq!(st.view.0, 0x0216);
+        for want in [0x0215, 0x0214, 0x0212, 0x0210, 0x020D, 0x020B, 0x0209] {
+            code_action(&mut st, CodeAct::Up);
+            assert_eq!(st.cursor, Some(want));
+        }
+    }
+
+    #[test]
+    fn clicks_find_their_line() {
+        assert_eq!(line_at(-1.0, 240.0, 24), None);
+        assert_eq!(line_at(0.0, 240.0, 24), Some(0));
+        assert_eq!(line_at(25.0, 240.0, 24), Some(2));
+        assert_eq!(line_at(239.9, 240.0, 24), Some(23));
+        assert_eq!(line_at(240.0, 240.0, 24), None);
+        assert_eq!(line_at(5.0, 240.0, 0), None);
     }
 
     #[test]

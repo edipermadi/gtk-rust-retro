@@ -935,6 +935,182 @@ pub fn assemble_line(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Syntax colouring
+
+/// What a piece of a line is, for syntax colouring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tok {
+    /// Spaces and punctuation.
+    Plain,
+    /// The `>` that marks the current instruction.
+    Marker,
+    /// A listing's address column.
+    Address,
+    /// A listing's byte column.
+    Bytes,
+    Label,
+    Mnemonic,
+    /// `.BYTE`, `EQU`, `*=` and the like.
+    Directive,
+    /// Numbers, with `#` for immediate.
+    Number,
+    /// Strings and character constants.
+    Text,
+    /// A name used in an operand.
+    Symbol,
+    /// `A`, `X` or `Y` in an operand.
+    Register,
+    Comment,
+}
+
+/// Split one line of source into pieces to colour. The pieces put
+/// together give back the line.
+pub fn highlight(line: &str) -> Vec<(Tok, &str)> {
+    let mut out: Vec<(Tok, &str)> = Vec::new();
+    let b = line.as_bytes();
+    let mut i = 0;
+    let mut seen_op = false;
+    let mut first_word = true;
+    while i < b.len() {
+        let c = b[i];
+        let start = i;
+        let tok = match c {
+            b' ' | b'\t' => {
+                while i < b.len() && matches!(b[i], b' ' | b'\t') {
+                    i += 1;
+                }
+                Tok::Plain
+            }
+            b';' => {
+                i = b.len();
+                Tok::Comment
+            }
+            b'"' => {
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += 1;
+                }
+                i = (i + 1).min(b.len());
+                Tok::Text
+            }
+            b'\'' => {
+                // 'c' or 'c
+                i += 1;
+                if i < b.len() {
+                    i += line[i..].chars().next().map_or(1, char::len_utf8);
+                }
+                if i < b.len() && b[i] == b'\'' {
+                    i += 1;
+                }
+                Tok::Text
+            }
+            b'#' => {
+                i += 1;
+                Tok::Number
+            }
+            b'$' | b'%' | b'0'..=b'9' => {
+                i += 1;
+                while i < b.len() && b[i].is_ascii_alphanumeric() {
+                    i += 1;
+                }
+                Tok::Number
+            }
+            b'*' | b'=' if !seen_op => {
+                // `*=`, `* =` or `NAME = ...`
+                i += 1;
+                seen_op = c == b'=';
+                Tok::Directive
+            }
+            _ if c.is_ascii_alphabetic() || c == b'_' || c == b'.' => {
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'.')
+                {
+                    i += 1;
+                }
+                let word = &line[start..i];
+                let colon = i < b.len() && b[i] == b':';
+                let t = if seen_op {
+                    if matches!(word.to_ascii_uppercase().as_str(), "A" | "X" | "Y") {
+                        Tok::Register
+                    } else {
+                        Tok::Symbol
+                    }
+                } else if colon || (first_word && start == 0 && !is_word_op(word)) {
+                    i += colon as usize;
+                    Tok::Label
+                } else if is_mnemonic(&word.to_ascii_uppercase()) {
+                    seen_op = true;
+                    Tok::Mnemonic
+                } else if directive(word).is_some() {
+                    seen_op = true;
+                    Tok::Directive
+                } else {
+                    // a name before `=` or `EQU`
+                    Tok::Label
+                };
+                first_word = false;
+                t
+            }
+            _ => {
+                i += line[i..].chars().next().map_or(1, char::len_utf8);
+                Tok::Plain
+            }
+        };
+        match out.last_mut() {
+            // pieces are next to each other, so a run of one kind joins up
+            Some((t, s)) if *t == tok && tok != Tok::Label => *s = &line[start - s.len()..i],
+            _ => out.push((tok, &line[start..i])),
+        }
+    }
+    out
+}
+
+fn is_word_op(word: &str) -> bool {
+    is_mnemonic(&word.to_ascii_uppercase()) || directive(word).is_some()
+}
+
+/// Colour a listing line: the address, the bytes, then from column
+/// `src_col` the source. A `>` before the address is a [`Tok::Marker`].
+pub fn highlight_listing(line: &str, src_col: usize) -> Vec<(Tok, &str)> {
+    let mut out: Vec<(Tok, &str)> = Vec::new();
+    let mut split = src_col.min(line.len());
+    while !line.is_char_boundary(split) {
+        split -= 1;
+    }
+    let (head, src) = line.split_at(split);
+    let mut i = 0;
+    let hb = head.as_bytes();
+    let mut first = true;
+    while i < hb.len() {
+        let start = i;
+        let tok = if hb[i] == b'>' {
+            i += 1;
+            Tok::Marker
+        } else if hb[i] == b' ' {
+            while i < hb.len() && hb[i] == b' ' {
+                i += 1;
+            }
+            Tok::Plain
+        } else {
+            while i < hb.len() && hb[i] != b' ' {
+                i += 1;
+            }
+            let t = if first { Tok::Address } else { Tok::Bytes };
+            first = false;
+            t
+        };
+        match out.last_mut() {
+            Some((Tok::Bytes, s)) if tok == Tok::Bytes || (tok == Tok::Plain && i < hb.len()) => {
+                // keep "A9 00" as one piece
+                *s = &head[start - s.len()..i];
+            }
+            _ => out.push((tok, &head[start..i])),
+        }
+    }
+    out.extend(highlight(src));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1073,6 +1249,99 @@ after   NOP
             e[0].starts_with("line 2:") && e[1].starts_with("line 3: unexpected ,Y"),
             "{e:?}"
         );
+    }
+
+    fn kinds<'a>(spans: &[(Tok, &'a str)]) -> Vec<(Tok, &'a str)> {
+        spans
+            .iter()
+            .filter(|(t, _)| *t != Tok::Plain)
+            .copied()
+            .collect()
+    }
+
+    #[test]
+    fn highlighting() {
+        use Tok::*;
+        let line = "loop:  LDA (ptr),Y   ; next \"byte\"";
+        let h = highlight(line);
+        assert_eq!(h.iter().map(|p| p.1).collect::<String>(), line);
+        assert_eq!(
+            kinds(&h),
+            vec![
+                (Label, "loop:"),
+                (Mnemonic, "LDA"),
+                (Symbol, "ptr"),
+                (Register, "Y"),
+                (Comment, "; next \"byte\""),
+            ]
+        );
+        assert_eq!(
+            kinds(&highlight("DELAY = $E0")),
+            vec![(Label, "DELAY"), (Directive, "="), (Number, "$E0")]
+        );
+        assert_eq!(
+            kinds(&highlight("        *= $0200")),
+            vec![(Directive, "*="), (Number, "$0200")]
+        );
+        assert_eq!(
+            kinds(&highlight("msg .TEXT \"HI;\",'x',13")),
+            vec![
+                (Label, "msg"),
+                (Directive, ".TEXT"),
+                (Text, "\"HI;\""),
+                (Text, "'x'"),
+                (Number, "13"),
+            ]
+        );
+        assert_eq!(
+            kinds(&highlight(" STA *+2,X")),
+            vec![(Mnemonic, "STA"), (Number, "2"), (Register, "X")]
+        );
+        assert_eq!(
+            kinds(&highlight(" LDA #<start")),
+            vec![(Mnemonic, "LDA"), (Number, "#"), (Symbol, "start")]
+        );
+        assert_eq!(
+            kinds(&highlight("x EQU 5")),
+            vec![(Label, "x"), (Directive, "EQU"), (Number, "5")]
+        );
+        assert_eq!(
+            kinds(&highlight_listing(">0200  A9 00     LDA #$00", 17)),
+            vec![
+                (Marker, ">"),
+                (Address, "0200"),
+                (Bytes, "A9 00"),
+                (Mnemonic, "LDA"),
+                (Number, "#$00"),
+            ]
+        );
+        assert_eq!(
+            kinds(&highlight_listing("0203", 16)),
+            vec![(Address, "0203")]
+        );
+    }
+
+    #[test]
+    fn highlighting_covers_every_line() {
+        // every disassembled instruction, and some awkward text
+        let none = |_| None;
+        for op in 0..=255u8 {
+            let mem = [op, 0x34, 0x12];
+            let l = disassemble(&mut |a| mem[a as usize % 3], 0, &none).format();
+            let h = highlight_listing(&l, 16);
+            assert_eq!(h.iter().map(|p| p.1).collect::<String>(), l);
+            assert!(
+                h.iter()
+                    .any(|p| matches!(p.0, Tok::Mnemonic | Tok::Directive)),
+                "{l}"
+            );
+        }
+        for s in ["'", "\"", "é ;ü", "a:b", "*", "=", "  'é", "$", "#"] {
+            let h = highlight(s);
+            assert_eq!(h.iter().map(|p| p.1).collect::<String>(), s);
+            let h = highlight_listing(s, 1);
+            assert_eq!(h.iter().map(|p| p.1).collect::<String>(), s);
+        }
     }
 
     #[test]

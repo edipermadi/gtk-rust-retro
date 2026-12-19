@@ -136,6 +136,10 @@ kim1 --assemble prog.asm prog.ptp    # ...and write paper tape (or .hex)
 kim1 --disassemble prog.ptp          # any loadable file, also prog.bin@0300
 ```
 
+On a terminal the output is in colour, so labels, mnemonics, directives,
+numbers, strings and comments stand out. Output piped to a file or
+another program stays plain, as it does when `NO_COLOR` is set.
+
 **In the window,** the **Code** button opens a panel:
 
 - **Disassembly:** with **Follow PC** on, it shows the code at the PC
@@ -145,6 +149,22 @@ kim1 --disassemble prog.ptp          # any loadable file, also prog.bin@0300
   still. Type an address in the box to look elsewhere.
 - **Labels:** a program loaded from source shows its own labels, as in
   `BNE show`.
+- **Cursor:** click a line to put a cursor on it. This turns Follow PC
+  off, so the view stays still while the program runs. Then:
+
+  | Key | Does |
+  |---|---|
+  | ↑ ↓ | the instruction above or below; the view scrolls to keep it in sight |
+  | Page Up, Page Down | a screenful up or down |
+  | Enter | edit this instruction: the line assembler opens with it filled in. Press Enter there to store the change, and the cursor moves on to the next instruction |
+  | Home, Esc | drop the cursor and follow the PC again |
+
+  Other keys still work the keypad. Going up is a guess, because 6502
+  instructions are 1 to 3 bytes long. Above the lines shown, the
+  disassembler starts a little earlier and keeps the start that lines up
+  with the instruction below.
+- **Colours:** mnemonics, numbers, names and registers each have their
+  own colour, and a bar marks the current instruction.
 - **Line assembler:** type an instruction and press Enter. It is stored
   at the address shown above the box, and the address moves on. Start
   with `0300:` to assemble somewhere else.
@@ -198,6 +218,7 @@ ok
 | `disasm [ADDR] [N]` | N instructions (16) from ADDR (the PC, or the monitor's address) |
 | `asm [ADDR:] INSTRUCTION` | assemble one line into memory, as the Code panel does |
 | `show code\|tty on\|off` | show or hide a side panel |
+| `code [up\|down\|pgup\|pgdn\|home\|enter\|line N]` | move the Code panel's cursor as its keys and clicks do (`line 0` is the top line), and say where it is |
 | `tour [start\|next\|back\|close]` | run the tour, or say which step is shown |
 | `load PATH[@ADDR]`, `turbo on\|off` | as the buttons do (`.asm` is assembled) |
 
@@ -214,6 +235,7 @@ Every machine also has `help`, `ping`, `sleep MS`, `screenshot PATH
 - `src/kim.rs`: the machine (bus, keypad, display, built-in monitor)
 - `src/loader.rs`: program and ROM loading, paper tape and Intel HEX
   output
+- `src/colour.rs`: syntax colours for the Code panel and the terminal
 - `src/symbols.rs`: the KIM-1 names the assembler and disassembler know
 - `src/main.rs`: GTK user interface, the Code panel and the command
   line tools
