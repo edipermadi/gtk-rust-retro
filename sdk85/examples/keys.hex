@@ -1,0 +1,16 @@
+; Shows the code of each key pressed (RDKBD) and how many were pressed.
+; Loads and starts at 2000H. Press RESET to stop.
+;
+; 2000  21 00 00                         LXI  H,0
+; 2003  22 40 20                         SHLD 2040H       ; keys pressed
+; 2006  CD E7 02                 loop:   CALL RDKBD       ; wait for a key
+; 2009  CD 6E 03                         CALL UPDDT       ; show its code
+; 200C  2A 40 20                         LHLD 2040H
+; 200F  23                               INX  H
+; 2010  22 40 20                         SHLD 2040H
+; 2013  EB                               XCHG
+; 2014  CD 63 03                         CALL UPDAD       ; show the count
+; 2017  C3 06 20                         JMP  loop
+:10200000210000224020CDE702CD6E032A4020238C
+:0A201000224020EBCD6303C306203D
+:00000001FF

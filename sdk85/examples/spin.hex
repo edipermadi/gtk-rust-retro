@@ -1,0 +1,34 @@
+; Spins a segment on all six digits by writing the 8279 directly, and
+; lights SOD once per turn with SIM. Loads and starts at 2000H.
+;
+; 2000  3E 90                            MVI  A,90H       ; 8279: write display RAM from digit 0
+; 2002  32 00 19                         STA  1900H
+; 2005  06 01                            MVI  B,01H       ; segment a
+; 2007  0E 06                    loop:   MVI  C,6
+; 2009  78                       digit:  MOV  A,B
+; 200A  32 00 18                         STA  1800H
+; 200D  0D                               DCR  C
+; 200E  C2 09 20                         JNZ  digit
+; 2011  3E 90                            MVI  A,90H
+; 2013  32 00 19                         STA  1900H
+; 2016  78                               MOV  A,B
+; 2017  07                               RLC              ; next segment
+; 2018  FE 40                            CPI  40H         ; past segment f?
+; 201A  DA 1F 20                         JC   keep
+; 201D  3E 01                            MVI  A,01H
+; 201F  47                       keep:   MOV  B,A
+; 2020  0F                               RRC              ; SOD on while segment a is lit
+; 2021  E6 80                            ANI  80H
+; 2023  F6 40                            ORI  40H         ; SOE
+; 2025  30                               SIM
+; 2026  11 00 30                         LXI  D,3000H
+; 2029  1B                       wait:   DCX  D
+; 202A  7A                               MOV  A,D
+; 202B  B3                               ORA  E
+; 202C  C2 29 20                         JNZ  wait
+; 202F  C3 07 20                         JMP  loop
+:102000003E9032001906010E06783200180DC20902
+:10201000203E903200197807FE40DA1F203E01472B
+:102020000FE680F640301100301B7AB3C22920C37E
+:02203000072087
+:00000001FF

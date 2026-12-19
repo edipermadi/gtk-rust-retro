@@ -1,0 +1,17 @@
+; Counts in hex on the data field, using the monitor's UPDAD, UPDDT
+; and DELAY routines. Loads and starts at 2000H.
+;
+; 2000  AF                               XRA  A
+; 2001  32 40 20                         STA  2040H       ; the count
+; 2004  11 85 80                         LXI  D,8085H
+; 2007  CD 63 03                         CALL UPDAD       ; show DE in the address field
+; 200A  3A 40 20                 loop:   LDA  2040H
+; 200D  CD 6E 03                         CALL UPDDT       ; show A in the data field
+; 2010  11 00 40                         LXI  D,4000H
+; 2013  CD F1 05                         CALL DELAY
+; 2016  21 40 20                         LXI  H,2040H
+; 2019  34                               INR  M
+; 201A  C3 0A 20                         JMP  loop
+:10200000AF324020118580CD63033A4020CD6E036E
+:0D201000110040CDF10521402034C30A200D
+:00000001FF
