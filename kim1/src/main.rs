@@ -1,4 +1,4 @@
-mod cpu;
+use retro_common::mos6502 as cpu;
 mod kim;
 mod loader;
 mod riot;

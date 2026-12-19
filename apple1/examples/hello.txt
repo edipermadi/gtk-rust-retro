@@ -1,0 +1,14 @@
+; HELLO, WORLD! for the Apple-1. Load it, then type R and Return
+; (or type these lines at the monitor yourself, then 280R).
+;
+; 0280  A2 00     LDX #$00
+; 0282  BD 90 02  LDA MSG,X
+; 0285  F0 06     BEQ DONE
+; 0287  20 EF FF  JSR ECHO      ; $FFEF prints A
+; 028A  E8        INX
+; 028B  D0 F5     BNE $0282
+; 028D  4C 1F FF  DONE: JMP GETLINE  ; back to the monitor
+; 0290  MSG: "HELLO, WORLD!", CR, 0
+0280: A2 00 BD 90 02 F0 06 20 EF FF E8 D0 F5 4C 1F FF
+0290: 48 45 4C 4C 4F 2C 20 57 4F 52 4C 44 21 0D 00
+280R

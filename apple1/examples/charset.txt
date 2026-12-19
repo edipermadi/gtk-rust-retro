@@ -1,0 +1,12 @@
+; Prints the 64 characters the Apple-1 can show, over and over, at the
+; terminal's own pace of 60 characters a second. Press RESET to stop.
+;
+; 0280  A9 20     LDA #$20
+; 0282  20 EF FF  JSR ECHO
+; 0285  18        CLC
+; 0286  69 01     ADC #$01
+; 0288  C9 60     CMP #$60
+; 028A  D0 F6     BNE $0282
+; 028C  F0 F2     BEQ $0280
+0280: A9 20 20 EF FF 18 69 01 C9 60 D0 F6 F0 F2
+280R

@@ -15,7 +15,11 @@ decimal counter through the monitor's `SCANDS` routine.
 
 - **NMOS 6502**: every documented opcode, with NMOS decimal mode, cycle
   counts and the `JMP ($xxFF)` page bug. Undocumented opcodes run as
-  NOPs, and JAM opcodes halt the CPU.
+  NOPs, and JAM opcodes halt the CPU. It passes Klaus Dormann's 6502
+  functional test, decimal mode included. The core is shared with the
+  Apple-1 in [`retro-common`](../common/src); to run the test, set
+  `M6502_TEST=/path/to/6502_functional_test.bin` and run
+  `cargo test --release -p retro-common -- --ignored`.
 - **6530-002 / 6530-003**: ports, data direction registers and the
   interval timer (÷1/8/64/1024, IRQ flag). The 6530-003 timer IRQ is
   wired to the CPU.
@@ -127,7 +131,6 @@ Every machine also has `help`, `ping`, `sleep MS`, `screenshot PATH
 
 ## Source layout
 
-- `src/cpu.rs`: 6502 core
 - `src/riot.rs`: 6530 I/O and timer
 - `src/kim.rs`: the machine (bus, keypad, display, built-in monitor)
 - `src/loader.rs`: program and ROM loading

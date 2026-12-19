@@ -833,4 +833,34 @@ mod tests {
         cpu.step(&mut ram);
         assert_eq!(cpu.pc, 0x6C34);
     }
+
+    /// Klaus Dormann's 6502 functional test (decimal mode included). It
+    /// isn't distributed here: point M6502_TEST at
+    /// `6502_functional_test.bin` (64K image, start at $0400) and run
+    /// `cargo test --release -p retro-common -- --ignored`.
+    #[test]
+    #[ignore]
+    fn functional_test() {
+        let Ok(path) = std::env::var("M6502_TEST") else {
+            eprintln!("M6502_TEST not set; skipping");
+            return;
+        };
+        let image = std::fs::read(path).expect("read the test image");
+        let mut ram = Ram(image);
+        let mut cpu = Cpu::new();
+        cpu.pc = 0x0400;
+        loop {
+            let pc = cpu.pc;
+            cpu.step(&mut ram);
+            if cpu.pc == pc {
+                // every result, pass or fail, is a jump to itself
+                assert_eq!(
+                    pc, 0x3469,
+                    "trapped at {pc:04X} (test {:02X})",
+                    ram.0[0x200]
+                );
+                break;
+            }
+        }
+    }
 }

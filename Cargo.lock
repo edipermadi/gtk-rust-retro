@@ -11,6 +11,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "apple1"
+version = "0.1.0"
+dependencies = [
+ "gtk4",
+ "retro-common",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
