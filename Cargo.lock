@@ -489,6 +489,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sdk86"
+version = "0.1.0"
+dependencies = [
+ "gtk4",
+]
+
+[[package]]
 name = "serde_core"
 version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"

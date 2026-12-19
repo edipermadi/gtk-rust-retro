@@ -1,0 +1,36 @@
+; Counts in hex on the data field, writing the 8279 display RAM directly.
+; Loads and starts at 0000:0100. Press INTR to stop.
+;
+; 0100  BA EA FF                         mov  dx,0FFEAh     ; 8279 command port
+; 0103  B0 90                            mov  al,90h        ; write display RAM from digit 0
+; 0105  EE                               out  dx,al
+; 0106  BA E8 FF                         mov  dx,0FFE8h     ; 8279 data port
+; 0109  32 C0                            xor  al,al
+; 010B  EE EE EE EE                      out  dx,al (x4)    ; blank the address field
+; 010F  BB 00 00                         mov  bx,0          ; the counter
+; 0112  BA EA FF                 next:   mov  dx,0FFEAh
+; 0115  B0 94                            mov  al,94h        ; write from digit 4 (data field)
+; 0117  EE                               out  dx,al
+; 0118  BA E8 FF                         mov  dx,0FFE8h
+; 011B  B1 0C                            mov  cl,12
+; 011D  8B C3                    digit:  mov  ax,bx
+; 011F  D3 E8                            shr  ax,cl
+; 0121  25 0F 00                         and  ax,0Fh
+; 0124  BE 3A 01                         mov  si,segs
+; 0127  03 F0                            add  si,ax
+; 0129  2E 8A 04                         mov  al,cs:[si]
+; 012C  EE                               out  dx,al
+; 012D  80 E9 04                         sub  cl,4
+; 0130  79 EB                            jns  digit
+; 0132  43                               inc  bx
+; 0133  B9 00 40                         mov  cx,4000h
+; 0136  E2 FE                    wait:   loop wait
+; 0138  EB D8                            jmp  next
+; 013A  3F 06 5B 4F 66 6D 7D 07  segs:   db   3Fh,06h,...   ; 7-segment patterns for 0-F
+:10010000BAEAFFB090EEBAE8FF32C0EEEEEEEEBB18
+:100110000000BAEAFFB094EEBAE8FFB10C8BC3D38B
+:10012000E8250F00BE3A0103F02E8A04EE80E904B0
+:1001300079EB43B90040E2FEEBD83F065B4F666DBA
+:0A0140007D077F6F777C395E7971CF
+:0400000300000100F8
+:00000001FF

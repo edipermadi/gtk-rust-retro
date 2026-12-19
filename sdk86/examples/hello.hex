@@ -1,0 +1,51 @@
+; Shows HELLO on the display, greets the serial terminal (8251A at
+; FFF0h/FFF2h) and echoes what you type. Loads and starts at 0000:0100.
+;
+; 0100  BA EA FF                         mov  dx,0FFEAh     ; 8279 command port
+; 0103  B0 90                            mov  al,90h        ; write display RAM from digit 0
+; 0105  EE                               out  dx,al
+; 0106  BA E8 FF                         mov  dx,0FFE8h
+; 0109  BE 4B 01                         mov  si,segs
+; 010C  B9 08 00                         mov  cx,8
+; 010F  2E AC                    show:   cs lodsb
+; 0111  EE                               out  dx,al
+; 0112  E2 FB                            loop show
+; 0114  BE 53 01                         mov  si,msg
+; 0117  2E AC                    print:  cs lodsb
+; 0119  0A C0                            or   al,al
+; 011B  74 05                            jz   echo
+; 011D  E8 1C 00                         call putc
+; 0120  EB F5                            jmp  print
+; 0122  BA F2 FF                 echo:   mov  dx,0FFF2h     ; 8251A status
+; 0125  EC                       rx:     in   al,dx
+; 0126  A8 02                            test al,2          ; RxRDY
+; 0128  74 FB                            jz   rx
+; 012A  BA F0 FF                         mov  dx,0FFF0h     ; 8251A data
+; 012D  EC                               in   al,dx
+; 012E  E8 0B 00                         call putc
+; 0131  3C 0D                            cmp  al,0Dh
+; 0133  75 ED                            jnz  echo
+; 0135  B0 0A                            mov  al,0Ah        ; follow CR with LF
+; 0137  E8 02 00                         call putc
+; 013A  EB E6                            jmp  echo
+; 013C  50                       putc:   push ax
+; 013D  BA F2 FF                         mov  dx,0FFF2h
+; 0140  EC                       tx:     in   al,dx
+; 0141  A8 01                            test al,1          ; TxRDY
+; 0143  74 FB                            jz   tx
+; 0145  58                               pop  ax
+; 0146  BA F0 FF                         mov  dx,0FFF0h
+; 0149  EE                               out  dx,al
+; 014A  C3                               ret
+; 014B  76 79 38 38 3F 00 00 00  segs:   db   'HELLO   '    ; as 7-segment patterns
+; 0153  0D 0A 53 44 4B 2D 38 36  msg:    db   13,10,'SDK-86 says hello - type something',13,10,0
+:10010000BAEAFFB090EEBAE8FFBE4B01B908002E84
+:10011000ACEEE2FBBE53012EAC0AC07405E81C0035
+:10012000EBF5BAF2FFECA80274FBBAF0FFECE80BB7
+:10013000003C0D75EDB00AE80200EBE650BAF2FFA4
+:10014000ECA80174FB58BAF0FFEEC3767938383F5B
+:100150000000000D0A53444B2D383620736179732B
+:100160002068656C6C6F202D207479706520736F2A
+:0A0170006D657468696E670D0A0082
+:0400000300000100F8
+:00000001FF

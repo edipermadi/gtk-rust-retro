@@ -7,6 +7,7 @@ interfaces.
 |---|---|---|
 | MOS KIM-1 (1976, 6502) | [`kim1`](kim1/README.md) | `cargo run --release -p kim1 -- kim1/examples/counter.ptp` |
 | IMSAI 8080 (1975, 8080) | [`imsai8080`](imsai8080/README.md) | `cargo run --release -p imsai8080 -- --run imsai8080/examples/echo.hex` |
+| Intel SDK-86 (1978, 8086) | [`sdk86`](sdk86/README.md) | `cargo run --release -p sdk86 -- sdk86/examples/counter.hex` |
 
 You need Rust and the GTK 4 development files (`libgtk-4-dev` on
 Debian/Ubuntu). Run every test with `cargo test`.
