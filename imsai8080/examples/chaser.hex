@@ -1,0 +1,5 @@
+; Light chaser on the programmed output LEDs (port FFh).
+; The sense switches (A15-A8) set the speed; all down = default.
+:100000003E01472FD3FFDBFFB7C20E003E40571E15
+:0C001000001B7AB3C211007807C3020085
+:00000001FF
