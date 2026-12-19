@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "altair8800"
+version = "0.1.0"
+dependencies = [
+ "gtk4",
+ "retro-common",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -386,6 +394,7 @@ name = "imsai8080"
 version = "0.1.0"
 dependencies = [
  "gtk4",
+ "retro-common",
 ]
 
 [[package]]
@@ -489,6 +498,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "retro-common"
+version = "0.1.0"
+dependencies = [
+ "gtk4",
+]
+
+[[package]]
 name = "sdk85"
 version = "0.1.0"
 dependencies = [
@@ -500,6 +516,7 @@ name = "sdk86"
 version = "0.1.0"
 dependencies = [
  "gtk4",
+ "retro-common",
 ]
 
 [[package]]

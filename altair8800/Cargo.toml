@@ -1,0 +1,8 @@
+[package]
+name = "altair8800"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+gtk.workspace = true
+retro-common = { path = "../common" }

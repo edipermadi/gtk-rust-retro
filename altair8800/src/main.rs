@@ -1,0 +1,465 @@
+mod loader;
+mod machine;
+mod panel;
+use retro_common::terminal;
+
+use gtk::prelude::*;
+use gtk::{gdk, gio, glib};
+use machine::{Altair, Panel};
+use panel::Hit;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Instant;
+use terminal::Screen;
+
+const CPU_HZ: f64 = 2_000_000.0;
+const TURBO: f64 = 25.0;
+
+const CSS: &str = r#"
+.altair-board { background: #15192a; padding: 14px; }
+.altair-panel { border-radius: 6px; border: 3px solid #0b0e18; }
+.altair-crt { border-radius: 10px; border: 6px solid #2b2b2b; }
+.altair-status { color: #c0c8d8; font-family: monospace; font-size: 12px; }
+"#;
+
+struct Config {
+    ram_kb: usize,
+    run: bool,
+    program: Option<String>,
+}
+
+struct State {
+    m: Altair,
+    ram: usize,
+    lights: Panel,
+    pressed: Option<(usize, bool)>,
+    screen: Screen,
+    last: Option<Instant>,
+    turbo: bool,
+    upper: bool,
+    note: Option<String>,
+}
+
+fn parse_args() -> Result<Config, String> {
+    let mut cfg = Config {
+        ram_kb: 64,
+        run: false,
+        program: None,
+    };
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--mem" => {
+                let v = args.next().ok_or("--mem needs a value")?;
+                cfg.ram_kb = v
+                    .trim_end_matches(['K', 'k'])
+                    .parse()
+                    .ok()
+                    .filter(|k| (1..=64).contains(k))
+                    .ok_or("--mem takes 1 to 64 (KB)")?;
+            }
+            "--run" => cfg.run = true,
+            "-h" | "--help" => {
+                println!(
+                    "usage: altair8800 [--mem KB] [--run] [PROGRAM[@ADDR]]\n\n\
+                     PROGRAM: Intel HEX (.hex) or raw binary (loads at $0000\n\
+                     unless @ADDR is given).\n\
+                     --mem KB  RAM installed from $0000 (1-64, default 64)\n\
+                     --run     start running the program at once"
+                );
+                std::process::exit(0);
+            }
+            _ if cfg.program.is_none() => cfg.program = Some(a),
+            _ => return Err(format!("unexpected argument: {a}")),
+        }
+    }
+    Ok(cfg)
+}
+
+fn main() -> glib::ExitCode {
+    let cfg = match parse_args() {
+        Ok(c) => Rc::new(c),
+        Err(e) => {
+            eprintln!("altair8800: {e}");
+            return glib::ExitCode::FAILURE;
+        }
+    };
+    let app = gtk::Application::builder()
+        .application_id("io.github.edipermadi.Altair8800")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.connect_activate(move |app| build_ui(app, &cfg));
+    app.run_with_args::<&str>(&[])
+}
+
+fn load_note(r: Result<loader::Loaded, String>, run: bool) -> String {
+    match r {
+        Ok(l) if run => format!("Loaded {} bytes at ${:04X}", l.bytes, l.start),
+        Ok(l) => format!(
+            "Loaded {} bytes at ${:04X} - switch to RUN to start",
+            l.bytes, l.start
+        ),
+        Err(e) => format!("Load failed: {e}"),
+    }
+}
+
+fn build_ui(app: &gtk::Application, cfg: &Config) {
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string(CSS);
+    gtk::style_context_add_provider_for_display(
+        &gdk::Display::default().expect("no display"),
+        &provider,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
+
+    let ram = cfg.ram_kb * 1024;
+    let mut state = State {
+        m: Altair::new(ram),
+        ram,
+        lights: Panel::default(),
+        pressed: None,
+        screen: Screen::default(),
+        last: None,
+        turbo: false,
+        upper: true,
+        note: Some("Toggle in a program, or load one with the open button".into()),
+    };
+    if let Some(p) = &cfg.program {
+        let (path, addr) = loader::split_address(p);
+        let r = loader::load_program(&mut state.m, &path, addr);
+        if r.is_ok() && cfg.run {
+            state.m.start();
+        }
+        state.note = Some(load_note(r, cfg.run));
+    }
+    state.lights = state.m.panel();
+    let state = Rc::new(RefCell::new(state));
+
+    let window = gtk::ApplicationWindow::builder()
+        .application(app)
+        .title("Altair 8800")
+        .resizable(false)
+        .build();
+
+    // ---- header bar
+    let header = gtk::HeaderBar::new();
+    let open_btn = gtk::Button::from_icon_name("document-open-symbolic");
+    open_btn.set_tooltip_text(Some("Load program (Intel HEX or binary)"));
+    let power_btn = gtk::Button::from_icon_name("system-shutdown-symbolic");
+    power_btn.set_tooltip_text(Some("Power cycle (clears memory)"));
+    let turbo_btn = gtk::ToggleButton::with_label("Turbo");
+    turbo_btn.set_tooltip_text(Some("Run the CPU 25x faster than 2 MHz"));
+    let upper_btn = gtk::ToggleButton::with_label("ABC");
+    upper_btn.set_active(true);
+    upper_btn.set_tooltip_text(Some("Send letters typed on the terminal as upper case"));
+    let term_btn = gtk::ToggleButton::with_label("Terminal");
+    term_btn.set_active(true);
+    term_btn.set_tooltip_text(Some("Show the serial terminal window"));
+    for b in [open_btn.upcast_ref::<gtk::Widget>(), power_btn.upcast_ref()] {
+        b.set_focusable(false);
+        header.pack_start(b);
+    }
+    for b in [&term_btn, &upper_btn, &turbo_btn] {
+        b.set_focusable(false);
+        header.pack_end(b);
+    }
+    window.set_titlebar(Some(&header));
+
+    // ---- front panel
+    let panel = gtk::DrawingArea::new();
+    panel.set_content_width(panel::WIDTH);
+    panel.set_content_height(panel::HEIGHT);
+    panel.add_css_class("altair-panel");
+    {
+        let state = state.clone();
+        panel.set_draw_func(move |_, cr, _, _| {
+            let st = state.borrow();
+            panel::draw(cr, &st.lights, st.m.switches, st.pressed);
+        });
+    }
+    let click = gtk::GestureClick::new();
+    {
+        let state = state.clone();
+        click.connect_pressed(move |g, _, x, y| {
+            let mut st = state.borrow_mut();
+            match panel::hit(x, y) {
+                Some(Hit::Switch(bit)) => {
+                    let v = st.m.switches ^ (1 << bit);
+                    st.m.set_switches(v);
+                }
+                Some(Hit::Control(i, up)) => {
+                    st.pressed = Some((i, up));
+                    control(&mut st, i, up);
+                }
+                None => return,
+            }
+            st.lights = st.m.panel();
+            g.widget().unwrap().queue_draw();
+        });
+    }
+    {
+        let state = state.clone();
+        let release = move |w: Option<gtk::Widget>| {
+            state.borrow_mut().pressed = None;
+            if let Some(w) = w {
+                w.queue_draw();
+            }
+        };
+        let r2 = release.clone();
+        click.connect_released(move |g, _, _, _| release(g.widget()));
+        click.connect_stopped(move |g| r2(g.widget()));
+    }
+    panel.add_controller(click);
+    {
+        let motion = gtk::EventControllerMotion::new();
+        let panel2 = panel.clone();
+        motion.connect_motion(move |_, x, y| {
+            panel2.set_cursor_from_name(panel::hit(x, y).map(|_| "pointer"));
+        });
+        panel.add_controller(motion);
+    }
+
+    // ---- terminal
+    let crt = gtk::DrawingArea::new();
+    let (tw, th) = terminal::size();
+    crt.set_content_width(tw);
+    crt.set_content_height(th);
+    crt.set_halign(gtk::Align::Center);
+    crt.add_css_class("altair-crt");
+    crt.set_tooltip_text(Some(
+        "Serial terminal (88-2SIO at ports 10h/11h, 88-SIO at 00h/01h). Ctrl+Shift+V pastes.",
+    ));
+    {
+        let state = state.clone();
+        crt.set_draw_func(move |da, cr, _, _| {
+            let focused = da
+                .root()
+                .and_downcast::<gtk::Window>()
+                .is_some_and(|w| w.is_active());
+            terminal::draw(cr, &state.borrow().screen, focused);
+        });
+    }
+    // The terminal has its own window, like the real one beside the
+    // computer: the panel and an 80x24 screen don't fit one laptop screen.
+    let term_board = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    term_board.add_css_class("altair-board");
+    term_board.append(&crt);
+    let term_win = gtk::Window::builder()
+        .title("Altair 8800 Terminal")
+        .resizable(false)
+        .hide_on_close(true)
+        .child(&term_board)
+        .build();
+    {
+        let term_win = term_win.clone();
+        term_btn.connect_toggled(move |b| term_win.set_visible(b.is_active()));
+    }
+    {
+        let term_btn = term_btn.clone();
+        term_win.connect_visible_notify(move |w| term_btn.set_active(w.is_visible()));
+    }
+    {
+        let term_win = term_win.clone();
+        window.connect_destroy(move |_| term_win.destroy());
+    }
+
+    // ---- layout
+    // Open the window with the real two-line text: a non-resizable window
+    // may not grow later if the label starts empty (one line).
+    let status = gtk::Label::new(Some(&status_text(&state.borrow())));
+    status.add_css_class("altair-status");
+    status.set_xalign(0.0);
+    status.set_ellipsize(gtk::pango::EllipsizeMode::End);
+
+    let board = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    board.add_css_class("altair-board");
+    board.append(&panel);
+    board.append(&status);
+    window.set_child(Some(&board));
+
+    // ---- keyboard goes to the serial port, from either window
+    for target in [window.upcast_ref::<gtk::Window>(), &term_win] {
+        let keys = gtk::EventControllerKey::new();
+        let (state, window) = (state.clone(), window.clone());
+        keys.connect_key_pressed(move |_, keyval, _, mods| {
+            use gdk::ModifierType as M;
+            if mods.contains(M::CONTROL_MASK | M::SHIFT_MASK)
+                && matches!(keyval, gdk::Key::V | gdk::Key::v)
+            {
+                paste(&window, &state);
+                return glib::Propagation::Stop;
+            }
+            if mods.intersects(M::ALT_MASK | M::SUPER_MASK) {
+                return glib::Propagation::Proceed;
+            }
+            let mut st = state.borrow_mut();
+            match terminal::key_byte(keyval, mods, st.upper) {
+                Some(b) => {
+                    st.m.bus.rx.push_back(b);
+                    glib::Propagation::Stop
+                }
+                None => glib::Propagation::Proceed,
+            }
+        });
+        target.add_controller(keys);
+        let crt = crt.clone();
+        target.connect_is_active_notify(move |_| crt.queue_draw());
+    }
+
+    // ---- header actions
+    {
+        let state = state.clone();
+        turbo_btn.connect_toggled(move |b| state.borrow_mut().turbo = b.is_active());
+    }
+    {
+        let state = state.clone();
+        upper_btn.connect_toggled(move |b| state.borrow_mut().upper = b.is_active());
+    }
+    {
+        let state = state.clone();
+        power_btn.connect_clicked(move |_| {
+            let mut st = state.borrow_mut();
+            let switches = st.m.switches;
+            st.m = Altair::new(st.ram);
+            st.m.set_switches(switches);
+            st.screen = Screen::default();
+            st.note = Some("Power cycled".into());
+        });
+    }
+    {
+        let (state, window) = (state.clone(), window.clone());
+        open_btn.connect_clicked(move |_| {
+            let filter = gtk::FileFilter::new();
+            filter.set_name(Some("8080 programs"));
+            for p in ["*.hex", "*.ihx", "*.bin", "*.HEX", "*.BIN"] {
+                filter.add_pattern(p);
+            }
+            let all = gtk::FileFilter::new();
+            all.set_name(Some("All files"));
+            all.add_pattern("*");
+            let filters = gio::ListStore::new::<gtk::FileFilter>();
+            filters.append(&filter);
+            filters.append(&all);
+            let dialog = gtk::FileDialog::builder()
+                .title("Load program")
+                .modal(true)
+                .filters(&filters)
+                .build();
+            let state = state.clone();
+            dialog.open(Some(&window), gio::Cancellable::NONE, move |res| {
+                let Ok(file) = res else { return };
+                let Some(path) = file.path() else { return };
+                let mut st = state.borrow_mut();
+                st.m.stop();
+                let r = loader::load_program(&mut st.m, &path, None);
+                st.note = Some(load_note(r, false));
+            });
+        });
+    }
+
+    // ---- emulation loop, paced by the frame clock
+    {
+        let state = state.clone();
+        let status = status.clone();
+        let crt = crt.clone();
+        panel.add_tick_callback(move |da, _| {
+            let mut st = state.borrow_mut();
+            let now = Instant::now();
+            let dt = st
+                .last
+                .map(|t| now.duration_since(t).as_secs_f64())
+                .unwrap_or(0.0)
+                .min(0.1);
+            st.last = Some(now);
+            let speed = if st.turbo { TURBO } else { 1.0 };
+            st.m.run((dt * CPU_HZ * speed) as u64);
+            st.lights = st.m.panel();
+            if !st.m.bus.tx.is_empty() {
+                let out = std::mem::take(&mut st.m.bus.tx);
+                for b in out {
+                    st.screen.put(b);
+                }
+                if std::mem::take(&mut st.screen.bell)
+                    && let Some(d) = gdk::Display::default()
+                {
+                    d.beep();
+                }
+                crt.queue_draw();
+            }
+            let text = status_text(&st);
+            if status.text() != text {
+                status.set_text(&text);
+            }
+            da.queue_draw();
+            glib::ControlFlow::Continue
+        });
+    }
+
+    window.present();
+    if term_btn.is_active() {
+        term_win.present();
+    }
+}
+
+/// A control switch pushed up (`up`) or down.
+fn control(st: &mut State, i: usize, up: bool) {
+    let m = &mut st.m;
+    match (i, up) {
+        (0, true) => m.stop(),
+        (0, false) => m.start(),
+        (1, _) => m.single_step(),
+        (2, true) => m.examine(),
+        (2, false) => m.examine_next(),
+        (3, true) => m.deposit(),
+        (3, false) => m.deposit_next(),
+        (4, true) => m.reset(),
+        (4, false) => m.clear(),
+        (5, on) => m.protect(on),
+        _ => {}
+    }
+    st.note = match i {
+        1..=3 | 5 if m.running => Some("Switch to STOP first".into()),
+        3 if m.bus.is_protected(m.cpu.pc) => Some("That memory is protected".into()),
+        _ => None,
+    };
+}
+
+fn paste(window: &gtk::ApplicationWindow, state: &Rc<RefCell<State>>) {
+    let clipboard = window.clipboard();
+    let state = state.clone();
+    glib::spawn_future_local(async move {
+        if let Ok(Some(text)) = clipboard.read_text_future().await {
+            let mut st = state.borrow_mut();
+            let upper = st.upper;
+            for c in text.chars().filter(char::is_ascii) {
+                let b = match c {
+                    '\n' => b'\r',
+                    '\r' => continue,
+                    c if upper => c.to_ascii_uppercase() as u8,
+                    c => c as u8,
+                };
+                st.m.bus.rx.push_back(b);
+            }
+        }
+    });
+}
+
+fn status_text(st: &State) -> String {
+    let m = &st.m;
+    let run = if m.running { "RUN " } else { "STOP" };
+    let halt = if m.cpu.halted { "  HALT" } else { "" };
+    let regs = format!(
+        "{run}  PC {:04X}  A {:02X}  BC {:04X}  DE {:04X}  HL {:04X}  SP {:04X}{halt}",
+        m.cpu.pc,
+        m.cpu.a,
+        m.cpu.bc(),
+        m.cpu.de(),
+        m.cpu.hl(),
+        m.cpu.sp
+    );
+    let ram = format!("{}K RAM", st.ram / 1024);
+    match &st.note {
+        Some(n) => format!("{regs}   |  {ram}\n{n}"),
+        None => format!("{regs}   |  {ram}\n "),
+    }
+}

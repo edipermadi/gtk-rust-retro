@@ -98,6 +98,8 @@ back to the keypad. **Turbo** runs the CPU 20 times faster.
 - `src/cpu.rs`: 8086 core
 - `src/machine.rs`: the board (memory, 8279, 8251A, 8255A)
 - `src/monitor.rs`: the built-in keypad monitor
-- `src/terminal.rs`: the serial terminal (a copy of `imsai8080`'s)
 - `src/loader.rs`: program loading
 - `src/main.rs`: GTK user interface
+
+The serial terminal is in the shared [`retro-common`](../common/src)
+crate.

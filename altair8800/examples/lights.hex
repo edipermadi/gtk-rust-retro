@@ -1,0 +1,23 @@
+; Walks a light along address lights A8-A15 by reading memory at the
+; address it wants lit, the classic way to show something on an Altair.
+;
+; 0000  11 00 01                         LXI  D,0100H      ; the lit bit, starting at A8
+; 0003  06 14                    loop:   MVI  B,20
+; 0005  0E 00                    outer:  MVI  C,0
+; 0007  1A                       inner:  LDAX D            ; each read puts DE on the address bus
+; 0008  1A                               LDAX D
+; 0009  1A                               LDAX D
+; 000A  1A                               LDAX D
+; 000B  0D                               DCR  C
+; 000C  C2 07 00                         JNZ  inner
+; 000F  05                               DCR  B
+; 0010  C2 05 00                         JNZ  outer
+; 0013  EB                               XCHG
+; 0014  29                               DAD  H            ; shift the bit left
+; 0015  D2 1B 00                         JNC  keep
+; 0018  21 00 01                         LXI  H,0100H      ; past A15: back to A8
+; 001B  EB                       keep:   XCHG
+; 001C  C3 03 00                         JMP  loop
+:1000000011000106140E001A1A1A1A0DC207000573
+:0F001000C20500EB29D21B00210001EBC3030046
+:00000001FF

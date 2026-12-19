@@ -6,9 +6,13 @@ interfaces.
 | Machine | Crate | Run it |
 |---|---|---|
 | MOS KIM-1 (1976, 6502) | [`kim1`](kim1/README.md) | `cargo run --release -p kim1 -- kim1/examples/counter.ptp` |
+| MITS Altair 8800 (1975, 8080) | [`altair8800`](altair8800/README.md) | `cargo run --release -p altair8800 -- altair8800/examples/lights.hex` |
 | IMSAI 8080 (1975, 8080) | [`imsai8080`](imsai8080/README.md) | `cargo run --release -p imsai8080 -- --run imsai8080/examples/echo.hex` |
 | Intel SDK-85 (1977, 8085) | [`sdk85`](sdk85/README.md) | `cargo run --release -p sdk85 -- sdk85/examples/counter.hex` |
 | Intel SDK-86 (1978, 8086) | [`sdk86`](sdk86/README.md) | `cargo run --release -p sdk86 -- sdk86/examples/counter.hex` |
+
+The [`retro-common`](common/src) crate holds the parts the machines
+share: the 8080 core and the serial terminal.
 
 You need Rust and the GTK 4 development files (`libgtk-4-dev` on
 Debian/Ubuntu). Run every test with `cargo test`.

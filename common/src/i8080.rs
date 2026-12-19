@@ -558,7 +558,7 @@ mod tests {
 
     /// The classic exercisers (TST8080, 8080PRE, CPUTEST, 8080EXM). They
     /// aren't distributed here: point I8080_TESTS at a folder holding
-    /// them and run `cargo test --release -- --ignored`.
+    /// them and run `cargo test --release -p retro-common -- --ignored`.
     #[test]
     #[ignore]
     fn cpu_exercisers() {

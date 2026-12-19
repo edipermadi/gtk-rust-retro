@@ -297,7 +297,9 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
     pins.append(&sod_led);
 
     // ---- layout
-    let status = gtk::Label::new(None);
+    // Open the window with the real two-line text: a non-resizable window
+    // may not grow later if the label starts empty (one line).
+    let status = gtk::Label::new(Some(&status_text(&state.borrow())));
     status.add_css_class("sdk-status");
     status.set_xalign(0.0);
     status.set_ellipsize(gtk::pango::EllipsizeMode::End);

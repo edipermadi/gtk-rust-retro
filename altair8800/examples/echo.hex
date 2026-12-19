@@ -1,0 +1,40 @@
+; Prints a banner, then echoes the terminal on the 88-2SIO (ports 10H/11H).
+;
+; 0000  3E 03                            MVI  A,03H        ; 88-2SIO: reset the 6850
+; 0002  D3 10                            OUT  10H
+; 0004  3E 15                            MVI  A,15H        ; 8 bits, no parity, 1 stop
+; 0006  D3 10                            OUT  10H
+; 0008  31 00 01                         LXI  SP,0100H
+; 000B  21 3E 00                         LXI  H,msg
+; 000E  7E                       print:  MOV  A,M
+; 000F  B7                               ORA  A
+; 0010  CA 1A 00                         JZ   echo
+; 0013  CD 32 00                         CALL putc
+; 0016  23                               INX  H
+; 0017  C3 0E 00                         JMP  print
+; 001A  DB 10                    echo:   IN   10H          ; status
+; 001C  0F                               RRC               ; RDRF into carry
+; 001D  D2 1A 00                         JNC  echo
+; 0020  DB 11                            IN   11H
+; 0022  CD 32 00                         CALL putc
+; 0025  FE 0D                            CPI  0DH
+; 0027  C2 1A 00                         JNZ  echo
+; 002A  3E 0A                            MVI  A,0AH        ; follow CR with LF
+; 002C  CD 32 00                         CALL putc
+; 002F  C3 1A 00                         JMP  echo
+; 0032  F5                       putc:   PUSH PSW
+; 0033  DB 10                    wait:   IN   10H
+; 0035  E6 02                            ANI  02H          ; TDRE
+; 0037  CA 33 00                         JZ   wait
+; 003A  F1                               POP  PSW
+; 003B  D3 11                            OUT  11H
+; 003D  C9                               RET
+; 003E  0D 0A 41 4C 54 41 49 52  msg:    DB   13,10,'ALTAIR 8800 ECHO - type something',13,10,0
+:100000003E03D3103E15D310310001213E007EB7D0
+:10001000CA1A00CD320023C30E00DB100FD21A0023
+:10002000DB11CD3200FE0DC21A003E0ACD3200C3F4
+:100030001A00F5DB10E602CA3300F1D311C90D0A2C
+:10004000414C544149522038383030204543484FC4
+:10005000202D207479706520736F6D657468696EEA
+:04006000670D0A001E
+:00000001FF

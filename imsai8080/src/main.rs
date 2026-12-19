@@ -1,8 +1,8 @@
-mod cpu;
+use retro_common::i8080 as cpu;
 mod loader;
 mod machine;
 mod panel;
-mod terminal;
+use retro_common::terminal;
 
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
@@ -155,7 +155,7 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
     upper_btn.set_tooltip_text(Some("Send letters typed on the terminal as upper case"));
     let term_btn = gtk::ToggleButton::with_label("Terminal");
     term_btn.set_active(true);
-    term_btn.set_tooltip_text(Some("Show the serial terminal"));
+    term_btn.set_tooltip_text(Some("Show the serial terminal window"));
     for b in [open_btn.upcast_ref::<gtk::Widget>(), power_btn.upcast_ref()] {
         b.set_focusable(false);
         header.pack_start(b);
@@ -231,18 +231,43 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
         "Serial terminal (SIO-2 at ports 02h/03h). Ctrl+Shift+V pastes.",
     ));
     {
-        let (state, window) = (state.clone(), window.clone());
-        crt.set_draw_func(move |_, cr, _, _| {
-            terminal::draw(cr, &state.borrow().screen, window.is_active());
+        let state = state.clone();
+        crt.set_draw_func(move |da, cr, _, _| {
+            let focused = da
+                .root()
+                .and_downcast::<gtk::Window>()
+                .is_some_and(|w| w.is_active());
+            terminal::draw(cr, &state.borrow().screen, focused);
         });
     }
+    // The terminal has its own window, like the real one beside the
+    // computer: the panel and an 80x24 screen don't fit one laptop screen.
+    let term_board = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    term_board.add_css_class("imsai-board");
+    term_board.append(&crt);
+    let term_win = gtk::Window::builder()
+        .title("IMSAI 8080 Terminal")
+        .resizable(false)
+        .hide_on_close(true)
+        .child(&term_board)
+        .build();
     {
-        let crt = crt.clone();
-        term_btn.connect_toggled(move |b| crt.set_visible(b.is_active()));
+        let term_win = term_win.clone();
+        term_btn.connect_toggled(move |b| term_win.set_visible(b.is_active()));
+    }
+    {
+        let term_btn = term_btn.clone();
+        term_win.connect_visible_notify(move |w| term_btn.set_active(w.is_visible()));
+    }
+    {
+        let term_win = term_win.clone();
+        window.connect_destroy(move |_| term_win.destroy());
     }
 
     // ---- layout
-    let status = gtk::Label::new(None);
+    // Open the window with the real two-line text: a non-resizable window
+    // may not grow later if the label starts empty (one line).
+    let status = gtk::Label::new(Some(&status_text(&state.borrow())));
     status.add_css_class("imsai-status");
     status.set_xalign(0.0);
     status.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -250,13 +275,12 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
     let board = gtk::Box::new(gtk::Orientation::Vertical, 12);
     board.add_css_class("imsai-board");
     board.append(&panel);
-    board.append(&crt);
     board.append(&status);
     window.set_child(Some(&board));
 
-    // ---- keyboard goes to the serial port
-    let keys = gtk::EventControllerKey::new();
-    {
+    // ---- keyboard goes to the serial port, from either window
+    for target in [window.upcast_ref::<gtk::Window>(), &term_win] {
+        let keys = gtk::EventControllerKey::new();
         let (state, window) = (state.clone(), window.clone());
         keys.connect_key_pressed(move |_, keyval, _, mods| {
             use gdk::ModifierType as M;
@@ -278,11 +302,9 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
                 None => glib::Propagation::Proceed,
             }
         });
-    }
-    window.add_controller(keys);
-    {
+        target.add_controller(keys);
         let crt = crt.clone();
-        window.connect_is_active_notify(move |_| crt.queue_draw());
+        target.connect_is_active_notify(move |_| crt.queue_draw());
     }
 
     // ---- header actions
@@ -375,6 +397,9 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
     }
 
     window.present();
+    if term_btn.is_active() {
+        term_win.present();
+    }
 }
 
 /// A control paddle pushed up (`up`) or down.

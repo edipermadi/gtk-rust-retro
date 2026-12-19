@@ -29,8 +29,9 @@ LEDs, and the sense switches (the left eight paddles) set its speed.
   - Address/data paddles 15–8 are also the **sense switches**, read
     with `IN 0FFh`.
 - **Serial**: everything typed in the terminal goes to the CPU, and its
-  output appears there. The terminal is an 80x24 glass teletype
-  that handles BS, TAB, CR, LF, FF (clear screen) and BEL.
+  output appears there. The terminal is an 80x24 glass teletype in its
+  own window (the **Terminal** button shows or hides it). It handles BS,
+  TAB, CR, LF, FF (clear screen) and BEL.
 
 | Ports | Board | Status bits |
 |---|---|---|
@@ -76,7 +77,7 @@ RUN runs it. Supported formats:
 
 ## Keyboard
 
-Typing goes to the serial port. The **ABC** button (on by default)
+Typing in either window goes to the serial port. The **ABC** button (on by default)
 sends letters as upper case, which most 1970s software expects. Ctrl+key
 sends control codes, and Ctrl+Shift+V pastes the clipboard (newlines
 become CR). **Turbo** runs the CPU 25 times faster.
@@ -89,14 +90,15 @@ The classic CPU exercisers aren't included. To run them, put
 and run:
 
 ```
-I8080_TESTS=/path/to/folder cargo test --release -p imsai8080 -- --ignored
+I8080_TESTS=/path/to/folder cargo test --release -p retro-common -- --ignored
 ```
 
 ## Source layout
 
-- `src/cpu.rs`: 8080 core
 - `src/machine.rs`: the machine (memory, I/O ports, front panel logic)
 - `src/panel.rs`: drawing the front panel
-- `src/terminal.rs`: the serial terminal
 - `src/loader.rs`: program loading
 - `src/main.rs`: GTK user interface
+
+The 8080 core and the terminal are in the shared
+[`retro-common`](../common/src) crate.
