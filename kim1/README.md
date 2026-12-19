@@ -88,6 +88,43 @@ so pressing GO runs it.
 You need Rust and the GTK 4 development files (`libgtk-4-dev` on
 Debian/Ubuntu). Run tests with `cargo test -p kim1`.
 
+## Debug port
+
+Start with `--debug PORT` to control the emulator over TCP. It listens
+on 127.0.0.1 only. Send one command per line, and each reply ends with
+`ok` or `error: ...`:
+
+```
+$ cargo run --release -p kim1 -- --debug 7800 &
+$ nc localhost 7800
+key AD 0 2 0 0 DA A 9
+8 keys queued
+ok
+sleep 2000
+ok
+display
+0200 A9
+3F 5B 3F 3F 77 6F
+ok
+```
+
+| Command | Does |
+|---|---|
+| `status`, `regs` | the status line, the CPU registers |
+| `peek ADDR [LEN]`, `poke ADDR BYTE...` | read or write memory |
+| `key NAME...` | press keys 0.15 s apart (emulated time): `0`–`F`, `AD`, `DA`, `+`, `GO`, `PC`, `ST`, `RS` |
+| `display` | the LEDs as text, then each digit's segment byte |
+| `sst on\|off` | the single-step switch |
+| `type TEXT`, `tty` | send to the teletype, read what it printed |
+| `load PATH[@ADDR]`, `turbo on\|off` | as the buttons do |
+
+Keys are queued, so `sleep` before reading the display.
+
+Every machine also has `help`, `ping`, `sleep MS`, `screenshot PATH
+[WINDOW]` (saves a PNG) and `quit`. Numbers are hex (`2000`, `$2000`,
+`2000h`, `0x2000`), or decimal with `#`. `type` understands `\r`, `\n`,
+`\t`, `\e` and `\xHH`.
+
 ## Source layout
 
 - `src/cpu.rs`: 6502 core

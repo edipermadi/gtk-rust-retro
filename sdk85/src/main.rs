@@ -6,6 +6,7 @@ mod monitor;
 use gtk::prelude::*;
 use gtk::{cairo, gdk, gio, glib};
 use machine::{CPU_HZ, Key, Sdk85};
+use retro_common::debug;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Instant;
@@ -31,6 +32,7 @@ const CSS: &str = r#"
 struct Config {
     expand: bool,
     program: Option<String>,
+    debug: Option<u16>,
 }
 
 struct State {
@@ -47,16 +49,20 @@ fn parse_args() -> Result<Config, String> {
     let mut cfg = Config {
         expand: false,
         program: None,
+        debug: None,
     };
-    for a in std::env::args().skip(1) {
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
         match a.as_str() {
             "--expand" => cfg.expand = true,
+            "--debug" => cfg.debug = Some(debug::port_arg("--debug", args.next())?),
             "-h" | "--help" => {
                 println!(
-                    "usage: sdk85 [--expand] [PROGRAM[@ADDR]]\n\n\
+                    "usage: sdk85 [--expand] [--debug PORT] [PROGRAM[@ADDR]]\n\n\
                      PROGRAM: Intel HEX (.hex) or raw binary (loads at 2000H\n\
                      unless @ADDR is given).\n\
-                     --expand  add the second 8155 (RAM at 2800H-28FFH, ports 28H-2DH)"
+                     --expand  add the second 8155 (RAM at 2800H-28FFH, ports 28H-2DH)\n\
+                     --debug PORT  accept debug commands on 127.0.0.1:PORT"
                 );
                 std::process::exit(0);
             }
@@ -432,6 +438,27 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
         });
     }
 
+    if let Some(port) = cfg.debug {
+        let (state, turbo_btn) = (state.clone(), turbo_btn.clone());
+        let sid = sid.clone();
+        let windows = vec![("main", window.clone().upcast::<gtk::Window>())];
+        let r = debug::serve(port, windows, DEBUG_HELP, move |c| {
+            if c.name == "turbo" {
+                // through the button, which updates the state itself
+                turbo_btn.set_active(c.on_off(0)?);
+                return Ok(String::new());
+            }
+            if c.name == "sid" {
+                sid.set_active(c.on_off(0)?);
+                return Ok(String::new());
+            }
+            debug_command(&mut state.borrow_mut(), c)
+        });
+        if let Err(e) = r {
+            eprintln!("sdk85: can't open debug port {port}: {e}");
+        }
+    }
+
     window.present();
 }
 
@@ -549,4 +576,122 @@ fn segment_path(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, t: f64, s: 
         }
     }
     cr.close_path();
+}
+
+/// Print the digits as characters, then the raw segment bytes.
+fn show_digits(segs: &[u8], split: usize) -> String {
+    let text: String = segs
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| {
+            format!(
+                "{}{}",
+                if i == split { " " } else { "" },
+                debug::seg_char(b)
+            )
+        })
+        .collect();
+    let raw: Vec<String> = segs.iter().map(|b| format!("{b:02X}")).collect();
+    format!("{text}\n{}", raw.join(" "))
+}
+
+fn peek_len(c: &debug::Command) -> Result<u32, String> {
+    match c.args.get(1) {
+        Some(v) => Ok(debug::parse_num(v)?.min(0x1000)),
+        None => Ok(16),
+    }
+}
+
+const DEBUG_HELP: &str = "\
+machine commands:
+status                   the status line
+regs                     CPU registers
+peek ADDR [LEN]          dump memory (LEN default 10h; numbers are hex)
+poke ADDR BYTE...        store bytes (RAM only)
+key NAME...              press keys: 0-F exec(.) next(,) go subst exam step
+                         reset vect
+display                  what the LEDs show, then each digit's segments
+sid on|off               the SID switch
+load PATH[@ADDR]         load a program
+turbo on|off             run 20x faster";
+
+fn key_by_name(name: &str) -> Option<Key> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "exec" | "." => Key::Exec,
+        "next" | "," => Key::Next,
+        "go" => Key::Go,
+        "subst" | "substmem" | "subst-mem" => Key::SubstMem,
+        "exam" | "examreg" | "exam-reg" => Key::ExamReg,
+        "step" | "singlestep" | "single-step" => Key::SingleStep,
+        "reset" => Key::Reset,
+        "vect" | "vectintr" | "vect-intr" | "intr" => Key::VectIntr,
+        n if n.len() == 1 => Key::Hex(u8::from_str_radix(n, 16).ok()?),
+        _ => return None,
+    })
+}
+
+fn debug_command(st: &mut State, c: &debug::Command) -> debug::Reply {
+    match c.name.as_str() {
+        "status" => Ok(status_text(st)),
+        "regs" => {
+            let p = &st.m.cpu;
+            Ok(format!(
+                "PC={:04X} SP={:04X} A={:02X} F={:02X} BC={:04X} DE={:04X} HL={:04X} IE={} MASK={:X} HALT={} SOD={} SID={}",
+                p.pc,
+                p.sp,
+                p.a,
+                p.psw(),
+                p.bc(),
+                p.de(),
+                p.hl(),
+                p.ie as u8,
+                p.mask,
+                p.halted as u8,
+                p.sod as u8,
+                p.sid as u8
+            ))
+        }
+        "peek" => {
+            let a = c.num(0)?;
+            let bytes: Vec<u8> = (0..peek_len(c)?)
+                .map(|i| st.m.bus.peek(a.wrapping_add(i) as u16))
+                .collect();
+            Ok(debug::hex_dump(a, &bytes))
+        }
+        "poke" => {
+            let a = c.num(0)?;
+            if c.args.len() < 2 {
+                return Err("poke ADDR BYTE...".into());
+            }
+            for (i, v) in c.args[1..].iter().enumerate() {
+                let v = debug::parse_num(v)?;
+                st.m.bus.poke(a.wrapping_add(i as u32) as u16, v as u8);
+            }
+            Ok(String::new())
+        }
+        "key" | "keys" => {
+            let keys = c
+                .args
+                .iter()
+                .map(|n| key_by_name(n).ok_or_else(|| format!("no key named {n}")))
+                .collect::<Result<Vec<_>, _>>()?;
+            if keys.is_empty() {
+                return Err("key NAME...".into());
+            }
+            for k in keys {
+                st.m.key(k);
+            }
+            Ok(show_digits(&st.m.digits(), 4))
+        }
+        "display" => Ok(show_digits(&st.m.digits(), 4)),
+        "load" => {
+            let (path, addr) = loader::split_address(c.rest.trim());
+            let r = loader::load_program(&mut st.m, &path, addr);
+            let ok = r.is_ok();
+            let note = load_note(r);
+            st.note = Some(note.clone());
+            if ok { Ok(note) } else { Err(note) }
+        }
+        _ => Err(format!("unknown command {} (try help)", c.name)),
+    }
 }

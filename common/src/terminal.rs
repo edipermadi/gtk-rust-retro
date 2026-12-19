@@ -37,6 +37,20 @@ impl Screen {
         }
     }
 
+    /// The screen as text, trailing blanks trimmed, one line per row.
+    pub fn text(&self) -> String {
+        let mut rows: Vec<String> = (0..ROWS)
+            .map(|r| {
+                let line: String = self.row(r).iter().map(|&b| b as char).collect();
+                line.trim_end().to_string()
+            })
+            .collect();
+        while rows.last().is_some_and(|r| r.is_empty()) {
+            rows.pop();
+        }
+        rows.join("\n")
+    }
+
     pub fn put(&mut self, b: u8) {
         match b & 0x7F {
             0x07 => self.bell = true,

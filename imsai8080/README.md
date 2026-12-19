@@ -93,6 +93,46 @@ and run:
 I8080_TESTS=/path/to/folder cargo test --release -p retro-common -- --ignored
 ```
 
+## Debug port
+
+Start with `--debug PORT` to control the emulator over TCP. It listens
+on 127.0.0.1 only. Send one command per line, and each reply ends with
+`ok` or `error: ...`:
+
+```
+$ cargo run --release -p imsai8080 -- --debug 7800 &
+$ nc localhost 7800
+switches 0
+0000
+ok
+press examine
+ok
+lights
+address 0000000000000000
+data    00000000
+status  10100010  (WO M1 MEMR)
+INTE 0 RUN 0
+ok
+```
+
+| Command | Does |
+|---|---|
+| `status`, `regs` | the status line, the CPU registers |
+| `peek ADDR [LEN]`, `poke ADDR BYTE...` | read or write memory |
+| `pc ADDR` | set the program counter |
+| `switches [VALUE]` | show or set the 16 address/data switches |
+| `press NAME` | push a control switch by either of its labels: `stop`, `run`, `single-step`, `examine`, `exam-next`, `deposit`, `dep-next`, `reset`, `ext-clr` |
+| `lights` | the panel lights (`1` lit, `~` glowing, `0` dark) |
+| `type TEXT`, `screen` | send to the serial port, read the terminal's text |
+| `load PATH[@ADDR]`, `turbo on\|off` | as the buttons do |
+
+`screenshot PATH terminal` saves the terminal window.
+
+Every machine also has `help`, `ping`, `sleep MS`, `screenshot PATH
+[WINDOW]` (saves a PNG) and `quit`. Numbers are hex (`2000`, `$2000`,
+`2000h`, `0x2000`), or decimal with `#`. `type` understands `\r`, `\n`,
+`\t`, `\e` and `\xHH`.
+
 ## Source layout
 
 - `src/machine.rs`: the machine (memory, I/O ports, front panel logic)

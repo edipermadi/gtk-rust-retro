@@ -14,5 +14,10 @@ interfaces.
 The [`retro-common`](common/src) crate holds the parts the machines
 share: the 8080 core and the serial terminal.
 
+Every machine takes `--debug PORT` to open a TCP control port on
+127.0.0.1. Through it you can press keys and switches, read the display,
+lights, registers and memory, type on the terminal, and save screenshots.
+Each machine's README lists its commands.
+
 You need Rust and the GTK 4 development files (`libgtk-4-dev` on
 Debian/Ubuntu). Run every test with `cargo test`.

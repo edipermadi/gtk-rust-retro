@@ -118,6 +118,35 @@ TST8080 too, put `TST8080.COM` in a folder and run:
 I8080_TESTS=/path/to/folder cargo test --release -p sdk85 -- --ignored
 ```
 
+## Debug port
+
+Start with `--debug PORT` to control the emulator over TCP. It listens
+on 127.0.0.1 only. Send one command per line, and each reply ends with
+`ok` or `error: ...`:
+
+```
+$ cargo run --release -p sdk85 -- --debug 7800 &
+$ nc localhost 7800
+key subst 2 0 0 0 next
+2000 00.
+5B 3F 3F 3F 3F BF
+ok
+```
+
+| Command | Does |
+|---|---|
+| `status`, `regs` | the status line, the CPU registers (with SID/SOD) |
+| `peek ADDR [LEN]`, `poke ADDR BYTE...` | read or write memory |
+| `key NAME...` | press keys: `0`–`F`, `exec` (`.`), `next` (`,`), `go`, `subst`, `exam`, `step`, `reset`, `vect`. Replies with the display. |
+| `display` | the LEDs as text, then each digit's segment byte |
+| `sid on\|off` | the SID switch |
+| `load PATH[@ADDR]`, `turbo on\|off` | as the buttons do |
+
+Every machine also has `help`, `ping`, `sleep MS`, `screenshot PATH
+[WINDOW]` (saves a PNG) and `quit`. Numbers are hex (`2000`, `$2000`,
+`2000h`, `0x2000`), or decimal with `#`. `type` understands `\r`, `\n`,
+`\t`, `\e` and `\xHH`.
+
 ## Source layout
 
 - `src/cpu.rs`: 8085 core

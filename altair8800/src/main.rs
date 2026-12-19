@@ -1,7 +1,7 @@
 mod loader;
 mod machine;
 mod panel;
-use retro_common::terminal;
+use retro_common::{debug, terminal};
 
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
@@ -26,6 +26,7 @@ struct Config {
     ram_kb: usize,
     run: bool,
     program: Option<String>,
+    debug: Option<u16>,
 }
 
 struct State {
@@ -45,6 +46,7 @@ fn parse_args() -> Result<Config, String> {
         ram_kb: 64,
         run: false,
         program: None,
+        debug: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -59,13 +61,15 @@ fn parse_args() -> Result<Config, String> {
                     .ok_or("--mem takes 1 to 64 (KB)")?;
             }
             "--run" => cfg.run = true,
+            "--debug" => cfg.debug = Some(debug::port_arg("--debug", args.next())?),
             "-h" | "--help" => {
                 println!(
-                    "usage: altair8800 [--mem KB] [--run] [PROGRAM[@ADDR]]\n\n\
+                    "usage: altair8800 [--mem KB] [--run] [--debug PORT] [PROGRAM[@ADDR]]\n\n\
                      PROGRAM: Intel HEX (.hex) or raw binary (loads at $0000\n\
                      unless @ADDR is given).\n\
                      --mem KB  RAM installed from $0000 (1-64, default 64)\n\
-                     --run     start running the program at once"
+                     --run     start running the program at once\n\
+                     --debug PORT  accept debug commands on 127.0.0.1:PORT"
                 );
                 std::process::exit(0);
             }
@@ -395,6 +399,25 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
         });
     }
 
+    if let Some(port) = cfg.debug {
+        let (state, turbo_btn) = (state.clone(), turbo_btn.clone());
+        let windows = vec![
+            ("panel", window.clone().upcast::<gtk::Window>()),
+            ("terminal", term_win.clone()),
+        ];
+        let r = debug::serve(port, windows, DEBUG_HELP, move |c| {
+            if c.name == "turbo" {
+                // through the button, which updates the state itself
+                turbo_btn.set_active(c.on_off(0)?);
+                return Ok(String::new());
+            }
+            debug_command(&mut state.borrow_mut(), c)
+        });
+        if let Err(e) = r {
+            eprintln!("altair8800: can't open debug port {port}: {e}");
+        }
+    }
+
     window.present();
     if term_btn.is_active() {
         term_win.present();
@@ -461,5 +484,155 @@ fn status_text(st: &State) -> String {
     match &st.note {
         Some(n) => format!("{regs}   |  {ram}\n{n}"),
         None => format!("{regs}   |  {ram}\n "),
+    }
+}
+
+const DEBUG_HELP: &str = "\
+machine commands:
+status                   the status line
+regs                     CPU registers
+peek ADDR [LEN]          dump memory (LEN default 10h; numbers are hex)
+poke ADDR BYTE...        store bytes (ignores memory protect)
+pc ADDR                  set the program counter
+switches [VALUE]         show or set the 16 address/data switches
+press NAME               push a control switch: stop run single-step examine examine-next
+                         deposit deposit-next reset clr protect unprotect
+lights                   the panel lights (1 lit, ~ glowing, 0 dark)
+type TEXT                send TEXT to the serial port (\\r \\n \\e \\xHH)
+screen                   the terminal's text
+load PATH[@ADDR]         load a program
+turbo on|off             run 25x faster";
+
+/// A control switch by the name on either side of it ("exam next",
+/// "examine-next" and "EXAMINE_NEXT" all work).
+fn control_by_name(name: &str) -> Result<(usize, bool), String> {
+    let norm = |s: &str| -> String {
+        s.chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect::<String>()
+            .to_ascii_lowercase()
+    };
+    let want = norm(name);
+    if want == "singlestep" || want == "step" {
+        return Ok((1, true));
+    }
+    for (i, (up, down)) in panel::CONTROLS.iter().enumerate() {
+        if norm(up) == want {
+            return Ok((i, true));
+        }
+        if !down.is_empty() && norm(down) == want {
+            return Ok((i, false));
+        }
+    }
+    Err(format!("no control switch named {name}"))
+}
+
+fn debug_command(st: &mut State, c: &debug::Command) -> debug::Reply {
+    match c.name.as_str() {
+        "status" => Ok(status_text(st)),
+        "regs" => {
+            let p = &st.m.cpu;
+            Ok(format!(
+                "PC={:04X} SP={:04X} A={:02X} F={:02X} BC={:04X} DE={:04X} HL={:04X} INTE={} HALT={} RUN={}",
+                p.pc,
+                p.sp,
+                p.a,
+                p.psw(),
+                p.bc(),
+                p.de(),
+                p.hl(),
+                p.inte as u8,
+                p.halted as u8,
+                st.m.running as u8
+            ))
+        }
+        "peek" => {
+            let a = c.num(0)?;
+            let n = match c.args.get(1) {
+                Some(v) => debug::parse_num(v)?.min(0x1000),
+                None => 16,
+            };
+            let bytes: Vec<u8> = (0..n)
+                .map(|i| st.m.bus.peek(a.wrapping_add(i) as u16))
+                .collect();
+            Ok(debug::hex_dump(a, &bytes))
+        }
+        "poke" => {
+            let a = c.num(0)?;
+            if c.args.len() < 2 {
+                return Err("poke ADDR BYTE...".into());
+            }
+            for (i, v) in c.args[1..].iter().enumerate() {
+                let v = debug::parse_num(v)?;
+                st.m.bus.load(a.wrapping_add(i as u32) as u16, v as u8);
+            }
+            Ok(String::new())
+        }
+        "pc" => {
+            st.m.set_pc(c.num(0)? as u16);
+            Ok(String::new())
+        }
+        "switches" => {
+            if let Some(v) = c.args.first() {
+                st.m.set_switches(debug::parse_num(v)? as u16);
+            }
+            Ok(format!("{:04X}", st.m.switches))
+        }
+        "press" => {
+            let (i, up) = control_by_name(c.rest.trim())?;
+            control(st, i, up);
+            if !st.m.running {
+                st.lights = st.m.panel();
+            }
+            Ok(st.note.clone().unwrap_or_default())
+        }
+        "lights" => {
+            if !st.m.running {
+                st.lights = st.m.panel();
+            }
+            let l = &st.lights;
+            let bits = |v: &[f32]| -> String {
+                v.iter()
+                    .rev()
+                    .map(|&x| match x {
+                        x if x >= 0.5 => '1',
+                        x if x > 0.0 => '~',
+                        _ => '0',
+                    })
+                    .collect()
+            };
+            let on = |b: bool| b as u8;
+            const NAMES: [&str; 8] = ["INTA", "WO", "STACK", "HLTA", "OUT", "M1", "INP", "MEMR"];
+            let lit: Vec<&str> = (0..8)
+                .filter(|&b| l.status[b] >= 0.5)
+                .map(|b| NAMES[b])
+                .collect();
+            let mut out = format!("address {}\n", bits(&l.addr));
+            out += &format!("data    {}\n", bits(&l.data));
+            out += &format!("status  {}  ({})\n", bits(&l.status), lit.join(" "));
+            out += &format!(
+                "INTE {} PROT {} WAIT {}",
+                on(l.inte),
+                on(l.prot),
+                on(l.wait)
+            );
+            Ok(out)
+        }
+        "type" => {
+            let bytes = debug::unescape(c.rest)?;
+            let n = bytes.len();
+            st.m.bus.rx.extend(bytes);
+            Ok(format!("{n} bytes queued"))
+        }
+        "screen" => Ok(st.screen.text()),
+        "load" => {
+            let (path, addr) = loader::split_address(c.rest.trim());
+            let r = loader::load_program(&mut st.m, &path, addr);
+            let ok = r.is_ok();
+            let note = load_note(r, false);
+            st.note = Some(note.clone());
+            if ok { Ok(note) } else { Err(note) }
+        }
+        _ => Err(format!("unknown command {} (try help)", c.name)),
     }
 }

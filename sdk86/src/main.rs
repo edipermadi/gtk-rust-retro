@@ -2,7 +2,7 @@ mod cpu;
 mod loader;
 mod machine;
 mod monitor;
-use retro_common::terminal;
+use retro_common::{debug, terminal};
 
 use gtk::prelude::*;
 use gtk::{cairo, gdk, gio, glib};
@@ -33,6 +33,7 @@ const CSS: &str = r#"
 struct Config {
     expand: bool,
     program: Option<String>,
+    debug: Option<u16>,
 }
 
 struct State {
@@ -49,16 +50,20 @@ fn parse_args() -> Result<Config, String> {
     let mut cfg = Config {
         expand: false,
         program: None,
+        debug: None,
     };
-    for a in std::env::args().skip(1) {
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
         match a.as_str() {
             "--expand" => cfg.expand = true,
+            "--debug" => cfg.debug = Some(debug::port_arg("--debug", args.next())?),
             "-h" | "--help" => {
                 println!(
-                    "usage: sdk86 [--expand] [PROGRAM[@[SEG:]OFF]]\n\n\
+                    "usage: sdk86 [--expand] [--debug PORT] [PROGRAM[@[SEG:]OFF]]\n\n\
                      PROGRAM: Intel HEX (.hex) or raw binary (loads at 0000:0100\n\
                      unless an address is given).\n\
-                     --expand  4K of RAM instead of 2K"
+                     --expand  4K of RAM instead of 2K\n\
+                     --debug PORT  accept debug commands on 127.0.0.1:PORT"
                 );
                 std::process::exit(0);
             }
@@ -490,6 +495,23 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
         });
     }
 
+    if let Some(port) = cfg.debug {
+        let (state, turbo_btn) = (state.clone(), turbo_btn.clone());
+        let _ = &upper_btn;
+        let windows = vec![("main", window.clone().upcast::<gtk::Window>())];
+        let r = debug::serve(port, windows, DEBUG_HELP, move |c| {
+            if c.name == "turbo" {
+                // through the button, which updates the state itself
+                turbo_btn.set_active(c.on_off(0)?);
+                return Ok(String::new());
+            }
+            debug_command(&mut state.borrow_mut(), c)
+        });
+        if let Err(e) = r {
+            eprintln!("sdk86: can't open debug port {port}: {e}");
+        }
+    }
+
     window.present();
 }
 
@@ -626,4 +648,146 @@ fn segment_path(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, t: f64, s: 
         }
     }
     cr.close_path();
+}
+
+/// Print the digits as characters, then the raw segment bytes.
+fn show_digits(segs: &[u8], split: usize) -> String {
+    let text: String = segs
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| {
+            format!(
+                "{}{}",
+                if i == split { " " } else { "" },
+                debug::seg_char(b)
+            )
+        })
+        .collect();
+    let raw: Vec<String> = segs.iter().map(|b| format!("{b:02X}")).collect();
+    format!("{text}\n{}", raw.join(" "))
+}
+
+fn peek_len(c: &debug::Command) -> Result<u32, String> {
+    match c.args.get(1) {
+        Some(v) => Ok(debug::parse_num(v)?.min(0x1000)),
+        None => Ok(16),
+    }
+}
+
+const DEBUG_HELP: &str = "\
+machine commands:
+status                   the status line
+regs                     CPU registers
+peek ADDR [LEN]          dump memory; ADDR is physical or SEG:OFF (hex)
+poke ADDR BYTE...        store bytes
+key NAME...              press keys: 0-F exec(.) next(,) + - : reg reset intr
+display                  what the LEDs show, then each digit's segments
+type TEXT                send TEXT to the serial port (\\r \\n \\e \\xHH)
+screen                   the terminal's text
+load PATH[@[SEG:]OFF]    load a program
+turbo on|off             run faster";
+
+fn key_by_name(name: &str) -> Option<Key> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "exec" | "." => Key::Exec,
+        "next" | "," => Key::Next,
+        "+" | "plus" => Key::Plus,
+        "-" | "minus" => Key::Minus,
+        ":" | "colon" => Key::Colon,
+        "reg" => Key::Reg,
+        "reset" => Key::Reset,
+        "intr" => Key::Intr,
+        n if n.len() == 1 => Key::Hex(u8::from_str_radix(n, 16).ok()?),
+        _ => return None,
+    })
+}
+
+/// A physical address, or SEG:OFF.
+fn address(s: &str) -> Result<u32, String> {
+    match s.split_once(':') {
+        Some((seg, off)) => Ok(cpu::phys(
+            debug::parse_num(seg)? as u16,
+            debug::parse_num(off)? as u16,
+        )),
+        None => Ok(debug::parse_num(s)? & 0xF_FFFF),
+    }
+}
+
+fn debug_command(st: &mut State, c: &debug::Command) -> debug::Reply {
+    use cpu::{AX, BP, BX, CS, CX, DI, DS, DX, ES, SI, SP, SS};
+    match c.name.as_str() {
+        "status" => Ok(status_text(st)),
+        "regs" => {
+            let p = &st.m.cpu;
+            let (r, sr) = (&p.regs, &p.sregs);
+            Ok(format!(
+                "AX={:04X} BX={:04X} CX={:04X} DX={:04X} SP={:04X} BP={:04X} SI={:04X} DI={:04X}\n\
+                 CS={:04X} DS={:04X} SS={:04X} ES={:04X} IP={:04X} FLAGS={:04X} HALT={}",
+                r[AX],
+                r[BX],
+                r[CX],
+                r[DX],
+                r[SP],
+                r[BP],
+                r[SI],
+                r[DI],
+                sr[CS],
+                sr[DS],
+                sr[SS],
+                sr[ES],
+                p.ip,
+                p.flags,
+                p.halted as u8
+            ))
+        }
+        "peek" => {
+            let a = address(c.arg(0)?)?;
+            let bytes: Vec<u8> = (0..peek_len(c)?)
+                .map(|i| st.m.bus.peek((a + i) & 0xF_FFFF))
+                .collect();
+            Ok(debug::hex_dump(a, &bytes))
+        }
+        "poke" => {
+            let a = address(c.arg(0)?)?;
+            if c.args.len() < 2 {
+                return Err("poke ADDR BYTE...".into());
+            }
+            for (i, v) in c.args[1..].iter().enumerate() {
+                let v = debug::parse_num(v)?;
+                st.m.bus.poke((a + i as u32) & 0xF_FFFF, v as u8);
+            }
+            Ok(String::new())
+        }
+        "key" | "keys" => {
+            let keys = c
+                .args
+                .iter()
+                .map(|n| key_by_name(n).ok_or_else(|| format!("no key named {n}")))
+                .collect::<Result<Vec<_>, _>>()?;
+            if keys.is_empty() {
+                return Err("key NAME...".into());
+            }
+            for k in keys {
+                st.m.key(k);
+            }
+            Ok(show_digits(&st.m.digits(), 4))
+        }
+        "display" => Ok(show_digits(&st.m.digits(), 4)),
+        "type" => {
+            let bytes = debug::unescape(c.rest)?;
+            let n = bytes.len();
+            st.m.bus.rx.extend(bytes);
+            Ok(format!("{n} bytes queued"))
+        }
+        "screen" => Ok(st.screen.text()),
+        "load" => {
+            let (path, at) = loader::split_address(c.rest.trim());
+            let r = loader::load_program(&mut st.m, &path, at);
+            let ok = r.is_ok();
+            let note = load_note(r);
+            st.note = Some(note.clone());
+            if ok { Ok(note) } else { Err(note) }
+        }
+        _ => Err(format!("unknown command {} (try help)", c.name)),
+    }
 }

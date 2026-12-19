@@ -93,6 +93,35 @@ Load a program with the open button, or name it on the command line as
 Click the terminal to type into it. Click the board to give the keyboard
 back to the keypad. **Turbo** runs the CPU 20 times faster.
 
+## Debug port
+
+Start with `--debug PORT` to control the emulator over TCP. It listens
+on 127.0.0.1 only. Send one command per line, and each reply ends with
+`ok` or `error: ...`:
+
+```
+$ cargo run --release -p sdk86 -- --debug 7800 &
+$ nc localhost 7800
+key reg
+-    0000
+40 00 00 00 3F 3F 3F 3F
+ok
+```
+
+| Command | Does |
+|---|---|
+| `status`, `regs` | the status line, the CPU registers |
+| `peek ADDR [LEN]`, `poke ADDR BYTE...` | read or write memory; ADDR is physical or `SEG:OFF` |
+| `key NAME...` | press keys: `0`–`F`, `exec` (`.`), `next` (`,`), `+`, `-`, `:`, `reg`, `reset`, `intr`. Replies with the display. |
+| `display` | the LEDs as text, then each digit's segment byte |
+| `type TEXT`, `screen` | send to the serial port, read the terminal's text |
+| `load PATH[@[SEG:]OFF]`, `turbo on\|off` | as the buttons do |
+
+Every machine also has `help`, `ping`, `sleep MS`, `screenshot PATH
+[WINDOW]` (saves a PNG) and `quit`. Numbers are hex (`2000`, `$2000`,
+`2000h`, `0x2000`), or decimal with `#`. `type` understands `\r`, `\n`,
+`\t`, `\e` and `\xHH`.
+
 ## Source layout
 
 - `src/cpu.rs`: 8086 core

@@ -412,6 +412,7 @@ name = "kim1"
 version = "0.1.0"
 dependencies = [
  "gtk4",
+ "retro-common",
 ]
 
 [[package]]
@@ -509,6 +510,7 @@ name = "sdk85"
 version = "0.1.0"
 dependencies = [
  "gtk4",
+ "retro-common",
 ]
 
 [[package]]

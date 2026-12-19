@@ -7,8 +7,9 @@ use glib::translate::IntoGlib;
 use gtk::prelude::*;
 use gtk::{cairo, gdk, gio, glib};
 use kim::{KEY_AD, KEY_DA, KEY_GO, KEY_PC, KEY_PLUS, Key, Kim};
+use retro_common::debug;
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
@@ -37,6 +38,7 @@ struct Config {
     rom_dir: Option<PathBuf>,
     expand: bool,
     program: Option<String>,
+    debug: Option<u16>,
 }
 
 struct State {
@@ -49,6 +51,9 @@ struct State {
     turbo: bool,
     held: HashSet<u32>,
     note: Option<String>,
+    /// Keys pressed from the debug port, waiting their turn.
+    key_queue: VecDeque<Key>,
+    next_key: u64,
 }
 
 impl State {
@@ -62,19 +67,22 @@ fn parse_args() -> Result<Config, String> {
         rom_dir: None,
         expand: false,
         program: None,
+        debug: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--rom-dir" => cfg.rom_dir = Some(args.next().ok_or("--rom-dir needs a value")?.into()),
             "--expand" => cfg.expand = true,
+            "--debug" => cfg.debug = Some(debug::port_arg("--debug", args.next())?),
             "-h" | "--help" => {
                 println!(
-                    "usage: kim1 [--rom-dir DIR] [--expand] [PROGRAM[@ADDR]]\n\n\
+                    "usage: kim1 [--rom-dir DIR] [--expand] [--debug PORT] [PROGRAM[@ADDR]]\n\n\
                      PROGRAM: KIM paper tape (.ptp), Intel HEX (.hex) or raw binary\n\
                      (raw binaries load at $0200 unless @ADDR is given).\n\
                      --expand  add RAM at $0400-$13FF\n\
-                     --rom-dir directory holding kim1.bin or 6530-002.bin/6530-003.bin"
+                     --rom-dir directory holding kim1.bin or 6530-002.bin/6530-003.bin\n\
+                     --debug PORT  accept debug commands on 127.0.0.1:PORT"
                 );
                 std::process::exit(0);
             }
@@ -142,6 +150,8 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
         turbo: false,
         held: HashSet::new(),
         note: None,
+        key_queue: VecDeque::new(),
+        next_key: 0,
     };
     if let Some(p) = &cfg.program {
         let (path, addr) = loader::split_address(p);
@@ -393,6 +403,7 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
             let mut st = state.borrow_mut();
             st.power_on();
             st.kim.sst = sst.is_active();
+            st.next_key = 0;
             st.note = Some("Power cycled".into());
             tty_view.buffer().set_text("");
         });
@@ -434,6 +445,7 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
     {
         let state = state.clone();
         let status = status.clone();
+        let tty_view = tty_view.clone();
         display.add_tick_callback(move |da, _| {
             let mut st = state.borrow_mut();
             let now = Instant::now();
@@ -446,6 +458,7 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
             let speed = if st.turbo { TURBO } else { 1.0 };
             let cycles = (dt * CPU_HZ * speed) as u64;
             if cycles > 0 {
+                feed_keys(&mut st);
                 st.kim.run(cycles);
                 st.frame = st.kim.display_frame();
             }
@@ -464,6 +477,34 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
             da.queue_draw();
             glib::ControlFlow::Continue
         });
+    }
+
+    if let Some(port) = cfg.debug {
+        let (state, turbo_btn) = (state.clone(), turbo_btn.clone());
+        let (sst, tty_view) = (sst.clone(), tty_view.clone());
+        let windows = vec![("main", window.clone().upcast::<gtk::Window>())];
+        let r = debug::serve(port, windows, DEBUG_HELP, move |c| {
+            if c.name == "turbo" {
+                // through the button, which updates the state itself
+                turbo_btn.set_active(c.on_off(0)?);
+                return Ok(String::new());
+            }
+            match c.name.as_str() {
+                "sst" => {
+                    sst.set_active(c.on_off(0)?);
+                    return Ok(String::new());
+                }
+                "tty" => {
+                    let b = tty_view.buffer();
+                    return Ok(b.text(&b.start_iter(), &b.end_iter(), false).to_string());
+                }
+                _ => {}
+            }
+            debug_command(&mut state.borrow_mut(), c)
+        });
+        if let Err(e) = r {
+            eprintln!("kim1: can't open debug port {port}: {e}");
+        }
     }
 
     window.present();
@@ -573,4 +614,144 @@ fn segment_path(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, t: f64, s: 
         }
     }
     cr.close_path();
+}
+
+/// Print the digits as characters, then the raw segment bytes.
+fn show_digits(segs: &[u8], split: usize) -> String {
+    let text: String = segs
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| {
+            format!(
+                "{}{}",
+                if i == split { " " } else { "" },
+                debug::seg_char(b)
+            )
+        })
+        .collect();
+    let raw: Vec<String> = segs.iter().map(|b| format!("{b:02X}")).collect();
+    format!("{text}\n{}", raw.join(" "))
+}
+
+fn peek_len(c: &debug::Command) -> Result<u32, String> {
+    match c.args.get(1) {
+        Some(v) => Ok(debug::parse_num(v)?.min(0x1000)),
+        None => Ok(16),
+    }
+}
+
+const DEBUG_HELP: &str = "\
+machine commands:
+status                   the status line
+regs                     CPU registers
+peek ADDR [LEN]          dump memory (LEN default 10h; numbers are hex)
+poke ADDR BYTE...        store bytes
+key NAME...              press keys, 0.15 s apart: 0-F AD DA + GO PC ST RS
+display                  what the LEDs show, then each digit's segments
+sst on|off               the single-step switch
+type TEXT                send TEXT to the teletype (\\r \\n \\e \\xHH)
+tty                      the teletype's text
+load PATH[@ADDR]         load a program
+turbo on|off             run 25x faster";
+
+/// Emulated cycles between keys pressed from the debug port.
+const KEY_GAP: u64 = 150_000;
+
+fn key_by_name(name: &str) -> Option<Key> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "ad" => Key::Pad(KEY_AD),
+        "da" => Key::Pad(KEY_DA),
+        "+" | "plus" => Key::Pad(KEY_PLUS),
+        "go" => Key::Pad(KEY_GO),
+        "pc" => Key::Pad(KEY_PC),
+        "st" | "stop" => Key::Stop,
+        "rs" | "reset" => Key::Reset,
+        n if n.len() == 1 => Key::Pad(u8::from_str_radix(n, 16).ok()?),
+        _ => return None,
+    })
+}
+
+/// Press the next queued debug key once the previous one has had time.
+fn feed_keys(st: &mut State) {
+    if st.kim.cpu.cycles < st.next_key {
+        return;
+    }
+    if let Some(k) = st.key_queue.pop_front() {
+        st.kim.key_down(k);
+        st.kim.key_up(k);
+        st.next_key = st.kim.cpu.cycles + KEY_GAP;
+    }
+}
+
+fn debug_command(st: &mut State, c: &debug::Command) -> debug::Reply {
+    match c.name.as_str() {
+        "status" => Ok(status_text(st)),
+        "regs" => {
+            let p = &st.kim.cpu;
+            Ok(format!(
+                "PC={:04X} A={:02X} X={:02X} Y={:02X} SP={:02X} P={:02X}",
+                p.pc, p.a, p.x, p.y, p.sp, p.p
+            ))
+        }
+        "peek" => {
+            let a = c.num(0)?;
+            let bytes: Vec<u8> = (0..peek_len(c)?)
+                .map(|i| st.kim.bus.peek(a.wrapping_add(i) as u16))
+                .collect();
+            Ok(debug::hex_dump(a, &bytes))
+        }
+        "poke" => {
+            let a = c.num(0)?;
+            if c.args.len() < 2 {
+                return Err("poke ADDR BYTE...".into());
+            }
+            for (i, v) in c.args[1..].iter().enumerate() {
+                let v = debug::parse_num(v)?;
+                st.kim.bus.poke(a.wrapping_add(i as u32) as u16, v as u8);
+            }
+            Ok(String::new())
+        }
+        "key" | "keys" => {
+            let keys = c
+                .args
+                .iter()
+                .map(|n| key_by_name(n).ok_or_else(|| format!("no key named {n}")))
+                .collect::<Result<Vec<_>, _>>()?;
+            if keys.is_empty() {
+                return Err("key NAME...".into());
+            }
+            st.key_queue.extend(keys);
+            Ok(format!("{} keys queued", st.key_queue.len()))
+        }
+        "display" => {
+            let segs: Vec<u8> = st
+                .frame
+                .iter()
+                .map(|d| {
+                    d.iter()
+                        .enumerate()
+                        .fold(0, |b, (i, &l)| if l > 0.3 { b | 1 << i } else { b })
+                })
+                .collect();
+            Ok(show_digits(&segs, 4))
+        }
+        "type" => {
+            let bytes = debug::unescape(c.rest)?;
+            let n = bytes.len();
+            st.kim.tty_in.extend(bytes);
+            Ok(format!("{n} bytes queued"))
+        }
+        "load" => {
+            let (path, addr) = loader::split_address(c.rest.trim());
+            match loader::load_program(&mut st.kim, &path, addr) {
+                Ok(l) => {
+                    let n = format!("Loaded {} bytes at ${:04X}", l.bytes, l.start);
+                    st.note = Some(n.clone());
+                    Ok(n)
+                }
+                Err(e) => Err(format!("Load failed: {e}")),
+            }
+        }
+        _ => Err(format!("unknown command {} (try help)", c.name)),
+    }
 }
