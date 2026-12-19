@@ -2,13 +2,15 @@ use retro_common::mos6502 as cpu;
 mod kim;
 mod loader;
 mod riot;
+mod symbols;
 
 use glib::translate::IntoGlib;
 use gtk::prelude::*;
 use gtk::{cairo, gdk, gio, glib};
 use kim::{KEY_AD, KEY_DA, KEY_GO, KEY_PC, KEY_PLUS, Key, Kim};
-use retro_common::debug;
-use std::cell::RefCell;
+use retro_common::tour::{self, Step, Target, Tour};
+use retro_common::{asm6502, debug};
+use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -29,6 +31,12 @@ const CSS: &str = r#"
 .kim-key.down { background: #b8b2a0; box-shadow: 0 1px 0 #8d8a7f; }
 .kim-sst { color: #e8e8e0; font-weight: 700; font-size: 12px; }
 .kim-status { color: #c8d8c8; font-family: monospace; font-size: 12px; }
+.kim-code .code-list {
+    background: #10140f; color: #b8e0b0; font-family: monospace; font-size: 12px;
+    padding: 4px 6px;
+}
+.kim-code label { color: #d8e8d8; }
+.kim-code .error { color: #ff9a8a; }
 .kim-tty textview, .kim-tty textview text {
     background: #f4f0e0; color: #202020; font-family: monospace; font-size: 13px;
 }
@@ -39,6 +47,10 @@ struct Config {
     expand: bool,
     program: Option<String>,
     debug: Option<u16>,
+    /// `--assemble SRC [OUT]`: assemble and exit.
+    assemble: Option<(PathBuf, Option<PathBuf>)>,
+    /// `--disassemble FILE[@ADDR]`: disassemble and exit.
+    disassemble: Option<String>,
 }
 
 struct State {
@@ -54,6 +66,14 @@ struct State {
     /// Keys pressed from the debug port, waiting their turn.
     key_queue: VecDeque<Key>,
     next_key: u64,
+    /// The loaded program's labels, for the disassembler.
+    names: symbols::Names,
+    /// Code panel: show the code at the PC (or the monitor's address)?
+    follow: bool,
+    /// First address shown, and the address after the last line shown.
+    view: (u16, u16),
+    /// Where the line assembler puts the next instruction.
+    asm_at: u16,
 }
 
 impl State {
@@ -68,18 +88,32 @@ fn parse_args() -> Result<Config, String> {
         expand: false,
         program: None,
         debug: None,
+        assemble: None,
+        disassemble: None,
     };
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
     while let Some(a) = args.next() {
         match a.as_str() {
             "--rom-dir" => cfg.rom_dir = Some(args.next().ok_or("--rom-dir needs a value")?.into()),
             "--expand" => cfg.expand = true,
             "--debug" => cfg.debug = Some(debug::port_arg("--debug", args.next())?),
+            "--assemble" => {
+                let src = args.next().ok_or("--assemble needs a source file")?;
+                let out = args.next_if(|a| !a.starts_with('-')).map(PathBuf::from);
+                cfg.assemble = Some((src.into(), out));
+            }
+            "--disassemble" => {
+                cfg.disassemble = Some(args.next().ok_or("--disassemble needs a file")?)
+            }
             "-h" | "--help" => {
                 println!(
-                    "usage: kim1 [--rom-dir DIR] [--expand] [--debug PORT] [PROGRAM[@ADDR]]\n\n\
-                     PROGRAM: KIM paper tape (.ptp), Intel HEX (.hex) or raw binary\n\
-                     (raw binaries load at $0200 unless @ADDR is given).\n\
+                    "usage: kim1 [--rom-dir DIR] [--expand] [--debug PORT] [PROGRAM[@ADDR]]\n\
+                            kim1 --assemble SOURCE [OUT.ptp|OUT.hex]\n\
+                            kim1 --disassemble PROGRAM[@ADDR]\n\n\
+                     PROGRAM: 6502 assembly (.asm, .s), KIM paper tape (.ptp), Intel HEX\n\
+                     (.hex) or raw binary (raw binaries load at $0200 unless @ADDR is given).\n\
+                     --assemble     print a listing; write paper tape or Intel HEX if OUT is given\n\
+                     --disassemble  print the program as 6502 code\n\
                      --expand  add RAM at $0400-$13FF\n\
                      --rom-dir directory holding kim1.bin or 6530-002.bin/6530-003.bin\n\
                      --debug PORT  accept debug commands on 127.0.0.1:PORT"
@@ -101,6 +135,19 @@ fn main() -> glib::ExitCode {
             return glib::ExitCode::FAILURE;
         }
     };
+    let done = |r: Result<(), String>| match r {
+        Ok(()) => glib::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("kim1: {e}");
+            glib::ExitCode::FAILURE
+        }
+    };
+    if let Some((src, out)) = &cfg.assemble {
+        return done(cli_assemble(src, out.as_deref()));
+    }
+    if let Some(p) = &cfg.disassemble {
+        return done(cli_disassemble(p));
+    }
     let app = gtk::Application::builder()
         .application_id("io.github.edipermadi.Kim1")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
@@ -152,13 +199,15 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
         note: None,
         key_queue: VecDeque::new(),
         next_key: 0,
+        names: symbols::Names::default(),
+        follow: true,
+        view: (0x0200, 0x0200),
+        asm_at: 0x0200,
     };
     if let Some(p) = &cfg.program {
         let (path, addr) = loader::split_address(p);
-        state.note = Some(match loader::load_program(&mut state.kim, &path, addr) {
-            Ok(l) => format!("Loaded {} bytes at ${:04X}", l.bytes, l.start),
-            Err(e) => format!("Load failed: {e}"),
-        });
+        let r = loader::load_program(&mut state.kim, &path, addr);
+        state.note = Some(loaded(&mut state, r, ""));
     }
     let state = Rc::new(RefCell::new(state));
 
@@ -176,13 +225,21 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
     power_btn.set_tooltip_text(Some("Power cycle (clears memory)"));
     let turbo_btn = gtk::ToggleButton::with_label("Turbo");
     turbo_btn.set_tooltip_text(Some("Run the CPU 25x faster than 1 MHz"));
+    let code_btn = gtk::ToggleButton::with_label("Code");
+    code_btn.set_tooltip_text(Some("Show the disassembler and line assembler"));
     let tty_btn = gtk::ToggleButton::with_label("TTY");
     tty_btn.set_tooltip_text(Some("Show the teletype (built-in monitor only)"));
-    for b in [open_btn.upcast_ref::<gtk::Widget>(), power_btn.upcast_ref()] {
+    let tour_btn = gtk::Button::with_label("?");
+    tour_btn.set_tooltip_text(Some("Take the tour of the KIM-1"));
+    for b in [
+        open_btn.upcast_ref::<gtk::Widget>(),
+        power_btn.upcast_ref(),
+        tour_btn.upcast_ref(),
+    ] {
         b.set_focusable(false);
         header.pack_start(b);
     }
-    for b in [&tty_btn, &turbo_btn] {
+    for b in [&code_btn, &tty_btn, &turbo_btn] {
         b.set_focusable(false);
         header.pack_end(b);
     }
@@ -339,6 +396,87 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
     status.set_ellipsize(gtk::pango::EllipsizeMode::End);
     status.set_max_width_chars(44);
 
+    // ---- code panel: disassembly and a line assembler
+    // A label rather than a TextView: the listing changes many times a
+    // second while a program runs, and a TextView lays out its lines in the
+    // background, so some frames were drawn with lines cut off.
+    let code_view = gtk::Label::builder()
+        .xalign(0.0)
+        .yalign(0.0)
+        .css_classes(["code-list"])
+        .build();
+    code_view.set_size_request(300, CODE_LINES as i32 * 17);
+    let view_entry = gtk::Entry::builder()
+        .placeholder_text("Address")
+        .max_width_chars(8)
+        .width_chars(8)
+        .build();
+    view_entry.set_tooltip_text(Some("Show the code from this address (hex)"));
+    let follow = gtk::CheckButton::with_label("Follow PC");
+    follow.set_active(true);
+    follow.set_tooltip_text(Some(
+        "Show the code at the PC, or at the monitor's address while it has control",
+    ));
+    let view_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    view_row.append(&view_entry);
+    view_row.append(&follow);
+    let asm_label = gtk::Label::new(Some("Assemble at 0200:"));
+    asm_label.set_xalign(0.0);
+    let asm_entry = gtk::Entry::builder()
+        .placeholder_text("LDA #$01   or   0300: JSR SCANDS")
+        .build();
+    let asm_msg = gtk::Label::new(Some(" "));
+    asm_msg.set_xalign(0.0);
+    asm_msg.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    asm_msg.set_max_width_chars(36);
+    let code_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    code_box.add_css_class("kim-code");
+    code_box.append(&view_row);
+    code_box.append(&code_view);
+    code_box.append(&asm_label);
+    code_box.append(&asm_entry);
+    code_box.append(&asm_msg);
+    code_box.set_visible(false);
+    {
+        let code_box = code_box.clone();
+        code_btn.connect_toggled(move |b| code_box.set_visible(b.is_active()));
+    }
+    {
+        let state = state.clone();
+        follow.connect_toggled(move |b| state.borrow_mut().follow = b.is_active());
+    }
+    {
+        let (state, follow) = (state.clone(), follow.clone());
+        view_entry.connect_activate(move |e| {
+            let Ok(a) = u16::from_str_radix(e.text().trim().trim_start_matches('$'), 16) else {
+                e.add_css_class("error");
+                return;
+            };
+            e.remove_css_class("error");
+            follow.set_active(false);
+            let mut st = state.borrow_mut();
+            st.view = (a, a);
+            st.asm_at = a;
+        });
+    }
+    {
+        let (state, asm_msg) = (state.clone(), asm_msg.clone());
+        asm_entry.connect_activate(move |e| {
+            let r = assemble_into(&mut state.borrow_mut(), e.text().trim());
+            match r {
+                Ok(line) => {
+                    asm_msg.remove_css_class("error");
+                    asm_msg.set_text(line.trim_end());
+                    e.set_text("");
+                }
+                Err(err) => {
+                    asm_msg.add_css_class("error");
+                    asm_msg.set_text(&err);
+                }
+            }
+        });
+    }
+
     let left = gtk::Box::new(gtk::Orientation::Vertical, 18);
     left.set_hexpand(true);
     left.append(&display);
@@ -347,8 +485,163 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
     let board = gtk::Box::new(gtk::Orientation::Horizontal, 18);
     board.add_css_class("kim-board");
     board.append(&left);
+    board.append(&code_box);
     board.append(&tty_box);
-    window.set_child(Some(&board));
+    let (tour, tour_layer) = Tour::new(&board);
+    window.set_child(Some(&tour_layer));
+
+    // ---- the tour
+    {
+        let keys = |pick: &dyn Fn(Key) -> bool| -> Vec<gtk::Widget> {
+            key_widgets
+                .iter()
+                .filter(|(k, _)| pick(*k))
+                .map(|(_, w)| w.clone().upcast())
+                .collect()
+        };
+        let area = |ws: &[&gtk::Widget]| Target::Area(ws.iter().map(|w| (*w).clone()).collect());
+        let show = |b: &gtk::ToggleButton, on: bool| {
+            let b = b.clone();
+            move || b.set_active(on)
+        };
+        let (code_open, code_shut) = (show(&code_btn, true), show(&code_btn, false));
+        let (tty_open, tty_shut) = (show(&tty_btn, true), show(&tty_btn, false));
+        tour.set_steps(vec![
+            Step::new(
+                "Welcome to the KIM-1",
+                "This short tour shows the parts of the emulator. Use Next and Back, \
+                 or the arrow keys; Esc or \u{d7} closes it. Everything keeps working while \
+                 you read, so try things as you go.",
+                Target::Center,
+            ),
+            Step::new(
+                "The display",
+                "Six LED digits. The left four show an address and the right two the \
+                 byte stored there. A running program can light them itself, as the \
+                 counter example does.",
+                area(&[display.upcast_ref()]),
+            ),
+            Step::new(
+                "Hex keys",
+                "Type addresses and data in hex. Your keyboard's 0\u{2013}9 and A\u{2013}F do the same.",
+                Target::Area(keys(&|k| matches!(k, Key::Pad(c) if c < 0x10))),
+            ),
+            Step::new(
+                "Entry keys",
+                "AD: the hex keys change the address. DA: they change the byte there, \
+                 which stores it in memory. +: on to the next address. PC: back to \
+                 where the program stopped.\n\
+                 Keyboard: F1 or [, F2 or ], Space or +, F3 or P.",
+                Target::Area(keys(&|k| {
+                    matches!(k, Key::Pad(c) if [KEY_AD, KEY_DA, KEY_PC, KEY_PLUS].contains(&c))
+                })),
+            ),
+            Step::new(
+                "Run and stop",
+                "GO runs the program at the address shown. ST stops it and shows where \
+                 it stopped. RS resets the computer and keeps memory.\n\
+                 Keyboard: Enter or G, Esc or S, F12 or R.",
+                Target::Area(keys(&|k| {
+                    matches!(k, Key::Stop | Key::Reset) || k == Key::Pad(KEY_GO)
+                })),
+            ),
+            Step::new(
+                "Single step",
+                "With SST on, each press of GO runs one instruction and then shows the \
+                 next address, so you can follow a program step by step.",
+                area(&[sst_box.upcast_ref()]),
+            ),
+            Step::new(
+                "Status line",
+                "Which monitor is in use, whether a program is running and where, and \
+                 messages such as what was just loaded.",
+                area(&[status.upcast_ref()]),
+            ),
+            Step::new(
+                "Load a program",
+                "Opens 6502 assembly (.asm), KIM paper tape (.ptp), Intel HEX or binary \
+                 files. Assembly is assembled as it loads. Then press GO to run it.",
+                Target::Header(open_btn.clone().upcast()),
+            ),
+            Step::new(
+                "Power",
+                "Switches the KIM-1 off and on again, which clears memory.",
+                Target::Header(power_btn.clone().upcast()),
+            ),
+            Step::new(
+                "Turbo",
+                "Runs the 6502 25 times faster than its 1 MHz.",
+                Target::Header(turbo_btn.clone().upcast()),
+            ),
+            Step::new(
+                "Code panel",
+                "The Code button opens this panel. It disassembles the program around \
+                 the PC as it runs, with > on the current instruction. Below it, type \
+                 an instruction such as LDA #$01 and press Enter to store it in memory.",
+                area(&[code_box.upcast_ref()]),
+            )
+            .on_enter({
+                let tty_shut = tty_shut.clone();
+                move || {
+                    tty_shut();
+                    code_open();
+                }
+            }),
+            Step::new(
+                "Teletype",
+                "The TTY button opens the teletype. Programs that print with the \
+                 monitor's OUTCH show up here, and what you type in the box goes to \
+                 GETCH. It needs the built-in monitor.",
+                area(&[tty_box.upcast_ref()]),
+            )
+            .on_enter(move || {
+                code_shut();
+                tty_open();
+            }),
+            Step::new(
+                "Try it",
+                "Press AD and type 0200, then DA and type A9: you've stored $A9 at \
+                 $0200. Or load examples/counter.asm and press GO.\n\
+                 The ? button runs this tour again.",
+                Target::Center,
+            )
+            .on_enter(tty_shut),
+        ]);
+        // Put the panels back as they were.
+        let before = Rc::new(Cell::new((false, false)));
+        {
+            let (before, code_btn, tty_btn) = (before.clone(), code_btn.clone(), tty_btn.clone());
+            tour.connect_start(move || before.set((code_btn.is_active(), tty_btn.is_active())));
+        }
+        {
+            let (code_btn, tty_btn) = (code_btn.clone(), tty_btn.clone());
+            tour.connect_finish(move || {
+                let (code, tty) = before.get();
+                code_btn.set_active(code);
+                tty_btn.set_active(tty);
+                tour::mark_seen("kim1");
+            });
+        }
+        let t = tour.clone();
+        tour_btn.connect_clicked(move |_| t.start());
+        // While the tour is open, the arrow keys and Esc belong to it.
+        let tour_keys = gtk::EventControllerKey::new();
+        tour_keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let t = tour.clone();
+        tour_keys.connect_key_pressed(move |_, keyval, _, _| {
+            if !t.is_active() {
+                return glib::Propagation::Proceed;
+            }
+            match keyval {
+                gdk::Key::Escape => t.close(),
+                gdk::Key::Right => t.next(),
+                gdk::Key::Left => t.back(),
+                _ => return glib::Propagation::Proceed,
+            }
+            glib::Propagation::Stop
+        });
+        window.add_controller(tour_keys);
+    }
 
     // ---- physical keyboard
     let keys = gtk::EventControllerKey::new();
@@ -432,11 +725,8 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
                 let Ok(file) = res else { return };
                 let Some(path) = file.path() else { return };
                 let mut st = state.borrow_mut();
-                let note = match loader::load_program(&mut st.kim, &path, None) {
-                    Ok(l) => format!("Loaded {} bytes at ${:04X} - press GO", l.bytes, l.start),
-                    Err(e) => format!("Load failed: {e}"),
-                };
-                st.note = Some(note);
+                let r = loader::load_program(&mut st.kim, &path, None);
+                st.note = Some(loaded(&mut st, r, " - press GO"));
             });
         });
     }
@@ -446,6 +736,8 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
         let state = state.clone();
         let status = status.clone();
         let tty_view = tty_view.clone();
+        let (code_box, code_view, asm_label) =
+            (code_box.clone(), code_view.clone(), asm_label.clone());
         display.add_tick_callback(move |da, _| {
             let mut st = state.borrow_mut();
             let now = Instant::now();
@@ -470,6 +762,17 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
                 tty_view.scroll_mark_onscreen(&mark);
                 buf.delete_mark(&mark);
             }
+            if code_box.is_visible() {
+                let start = code_view_start(&mut st);
+                let text = disasm_text(&st, start, CODE_LINES);
+                if code_view.text() != text {
+                    code_view.set_text(&text);
+                }
+                let label = format!("Assemble at {:04X}:", st.asm_at);
+                if asm_label.text() != label {
+                    asm_label.set_text(&label);
+                }
+            }
             let text = status_text(&st);
             if status.text() != text {
                 status.set_text(&text);
@@ -482,6 +785,8 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
     if let Some(port) = cfg.debug {
         let (state, turbo_btn) = (state.clone(), turbo_btn.clone());
         let (sst, tty_view) = (sst.clone(), tty_view.clone());
+        let (code_btn, tty_btn) = (code_btn.clone(), tty_btn.clone());
+        let tour = tour.clone();
         let windows = vec![("main", window.clone().upcast::<gtk::Window>())];
         let r = debug::serve(port, windows, DEBUG_HELP, move |c| {
             if c.name == "turbo" {
@@ -490,6 +795,29 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
                 return Ok(String::new());
             }
             match c.name.as_str() {
+                "tour" => {
+                    match c.args.first().map(|a| a.to_ascii_lowercase()).as_deref() {
+                        Some("start") => tour.start(),
+                        Some("next") => tour.next(),
+                        Some("back") => tour.back(),
+                        Some("close") => tour.close(),
+                        None | Some("status") => {}
+                        Some(a) => return Err(format!("tour start|next|back|close, not {a}")),
+                    }
+                    return Ok(match tour.current() {
+                        Some((i, n, title)) => format!("step {} of {n}: {title}", i + 1),
+                        None => "not running".into(),
+                    });
+                }
+                "show" => {
+                    let btn = match c.arg(0)?.to_ascii_lowercase().as_str() {
+                        "code" => &code_btn,
+                        "tty" => &tty_btn,
+                        p => return Err(format!("no panel named {p} (code, tty)")),
+                    };
+                    btn.set_active(c.on_off(1)?);
+                    return Ok(String::new());
+                }
                 "sst" => {
                     sst.set_active(c.on_off(0)?);
                     return Ok(String::new());
@@ -508,6 +836,11 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
     }
 
     window.present();
+    // The first time, the tour starts by itself.
+    if !tour::seen_marker("kim1").exists() {
+        let t = tour.clone();
+        glib::idle_add_local_once(move || t.start());
+    }
 }
 
 fn status_text(st: &State) -> String {
@@ -651,7 +984,12 @@ display                  what the LEDs show, then each digit's segments
 sst on|off               the single-step switch
 type TEXT                send TEXT to the teletype (\\r \\n \\e \\xHH)
 tty                      the teletype's text
-load PATH[@ADDR]         load a program
+disasm [ADDR] [N]        N instructions (default 16) from ADDR (default: the
+                         PC, or the monitor's address while it has control)
+asm [ADDR:] INSTRUCTION  assemble one line, at ADDR or after the last one
+show code|tty on|off     show or hide a side panel
+tour [start|next|back|close]  run the UI tour, or say which step is shown
+load PATH[@ADDR]         load a program (.asm source is assembled)
 turbo on|off             run 25x faster";
 
 /// Emulated cycles between keys pressed from the debug port.
@@ -743,15 +1081,278 @@ fn debug_command(st: &mut State, c: &debug::Command) -> debug::Reply {
         }
         "load" => {
             let (path, addr) = loader::split_address(c.rest.trim());
-            match loader::load_program(&mut st.kim, &path, addr) {
-                Ok(l) => {
-                    let n = format!("Loaded {} bytes at ${:04X}", l.bytes, l.start);
-                    st.note = Some(n.clone());
-                    Ok(n)
-                }
-                Err(e) => Err(format!("Load failed: {e}")),
-            }
+            let r = loader::load_program(&mut st.kim, &path, addr);
+            let ok = r.is_ok();
+            let note = loaded(st, r, "");
+            st.note = Some(note.clone());
+            if ok { Ok(note) } else { Err(note) }
         }
+        "disasm" => {
+            let start = match c.args.first() {
+                Some(a) => debug::parse_num(a)? as u16,
+                None => code_focus(st),
+            };
+            let n = match c.args.get(1) {
+                Some(v) => debug::parse_num(v)?.min(256) as usize,
+                None => 16,
+            };
+            Ok(disasm_text(st, start, n))
+        }
+        "asm" => assemble_into(st, c.rest.trim()),
         _ => Err(format!("unknown command {} (try help)", c.name)),
+    }
+}
+
+/// Instructions shown in the code panel.
+const CODE_LINES: usize = 24;
+
+/// Note a load, and keep an assembled program's labels for the
+/// disassembler.
+fn loaded(st: &mut State, r: Result<loader::Loaded, String>, hint: &str) -> String {
+    match r {
+        Ok(l) => {
+            st.names.set_program(&l.labels);
+            st.asm_at = l.start;
+            format!("Loaded {} bytes at ${:04X}{hint}", l.bytes, l.start)
+        }
+        Err(e) => format!("Load failed: {e}"),
+    }
+}
+
+/// Where the code is "now": the PC, or the monitor's address while the
+/// monitor has control.
+fn code_focus(st: &State) -> u16 {
+    if st.kim.in_monitor() {
+        st.kim.point()
+    } else {
+        st.kim.cpu.pc
+    }
+}
+
+/// The code panel's first address. Following, it moves only when the
+/// focus leaves the lines shown, so a loop doesn't make it jump.
+fn code_view_start(st: &mut State) -> u16 {
+    if st.follow {
+        let f = code_focus(st);
+        let (a, b) = st.view;
+        let inside = if a <= b {
+            (a..b).contains(&f)
+        } else {
+            f >= a || f < b
+        };
+        if !inside || a == b {
+            st.view.0 = f;
+        }
+    }
+    let lines = disasm_lines(st, st.view.0, CODE_LINES);
+    let end = lines
+        .last()
+        .map(|l| l.addr.wrapping_add(l.bytes.len() as u16))
+        .unwrap_or(st.view.0);
+    // leave room below the focus: the last few lines don't count
+    let near_end = lines
+        .get(CODE_LINES.saturating_sub(4))
+        .map(|l| l.addr)
+        .unwrap_or(end);
+    st.view.1 = near_end;
+    st.view.0
+}
+
+fn disasm_lines(st: &State, start: u16, n: usize) -> Vec<asm6502::Line> {
+    let kim = &st.kim;
+    asm6502::disassemble_range(&mut |a| kim.bus.peek(a), start, n, &|a| st.names.name(a))
+}
+
+/// Disassembly with `>` on the line at the PC (or the monitor's address).
+fn disasm_text(st: &State, start: u16, n: usize) -> String {
+    let focus = code_focus(st);
+    let mut out = String::new();
+    for l in disasm_lines(st, start, n) {
+        let mark = if l.addr == focus { '>' } else { ' ' };
+        out += &format!("{mark}{}\n", l.format());
+    }
+    out
+}
+
+/// The line assembler: `[ADDR:] INSTRUCTION`. Stores the bytes and
+/// returns the disassembled result.
+fn assemble_into(st: &mut State, text: &str) -> Result<String, String> {
+    let mut text = text;
+    if let Some((a, rest)) = text.split_once(':')
+        && let Ok(addr) = u16::from_str_radix(a.trim().trim_start_matches('$'), 16)
+    {
+        st.asm_at = addr;
+        text = rest.trim();
+    }
+    if text.is_empty() {
+        return Ok(format!("next address {:04X}", st.asm_at));
+    }
+    let at = st.asm_at;
+    let bytes = asm6502::assemble_line(text, at, &|n| st.names.lookup(n)).map_err(|e| {
+        // Addresses on the KIM are hex, but the assembler reads 302 as decimal.
+        let bare_number = text
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '$')
+            .any(|w| w.len() > 1 && w.chars().all(|c| c.is_ascii_digit()));
+        if bare_number && !e.starts_with("unknown") {
+            format!("{e} (numbers without $ are decimal)")
+        } else {
+            e
+        }
+    })?;
+    for (i, b) in bytes.iter().enumerate() {
+        st.kim.bus.poke(at.wrapping_add(i as u16), *b);
+    }
+    st.asm_at = at.wrapping_add(bytes.len() as u16);
+    let line = asm6502::Line {
+        addr: at,
+        bytes,
+        text: asm6502::disassemble(&mut |a| st.kim.bus.peek(a), at, &|a| st.names.name(a)).text,
+    };
+    Ok(line.format())
+}
+
+/// `kim1 --assemble SRC [OUT]`
+fn cli_assemble(src: &std::path::Path, out: Option<&std::path::Path>) -> Result<(), String> {
+    let text = std::fs::read_to_string(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    let a = asm6502::assemble(&text, &symbols::lookup).map_err(|errs| {
+        errs.iter()
+            .map(|e| format!("{}: {e}", src.display()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    })?;
+    print!("{}", a.listing);
+    if !a.symbols.is_empty() {
+        println!("\nSymbols:");
+        for (n, v) in &a.symbols {
+            println!("  {n:<12} {v:04X}");
+        }
+    }
+    println!(
+        "\n{} bytes{}",
+        a.bytes(),
+        a.start
+            .map(|s| format!(", start {s:04X}"))
+            .unwrap_or_default()
+    );
+    if let Some(out) = out {
+        let ext = out
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let data = match ext.as_str() {
+            "hex" | "ihx" => loader::write_intel_hex(&a.chunks),
+            "ptp" | "pap" => loader::write_paper_tape(&a.chunks),
+            _ => return Err(format!("{}: write .ptp or .hex", out.display())),
+        };
+        std::fs::write(out, data).map_err(|e| format!("{}: {e}", out.display()))?;
+        println!("wrote {}", out.display());
+    }
+    Ok(())
+}
+
+/// `kim1 --disassemble FILE[@ADDR]`
+fn cli_disassemble(arg: &str) -> Result<(), String> {
+    let (path, addr) = loader::split_address(arg);
+    let (parts, _, labels) = loader::read_program(&path, addr)?;
+    // paper tape and Intel HEX split code into short records: join the
+    // ones that follow on
+    let mut records: Vec<(u16, Vec<u8>)> = Vec::new();
+    for (a, d) in parts {
+        match records.last_mut() {
+            Some((b, prev)) if b.wrapping_add(prev.len() as u16) == a => prev.extend(d),
+            _ => records.push((a, d)),
+        }
+    }
+    let mut mem = vec![0u8; 0x10000];
+    for (a, d) in &records {
+        for (i, b) in d.iter().enumerate() {
+            mem[a.wrapping_add(i as u16) as usize] = *b;
+        }
+    }
+    let mut names = symbols::Names::default();
+    names.set_program(&labels);
+    for (a, d) in &records {
+        let end = *a as u32 + d.len() as u32;
+        println!("; {:04X}-{:04X}", a, end - 1);
+        let mut pc = *a as u32;
+        while pc < end {
+            if let Some(n) = labels.iter().find(|(_, v)| **v as u32 == pc).map(|l| l.0) {
+                println!("{n}:");
+            }
+            let l = asm6502::disassemble(&mut |x| mem[x as usize], pc as u16, &|x| names.name(x));
+            println!("{}", l.format());
+            pc += l.bytes.len() as u32;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> State {
+        State {
+            kim: Kim::new(None, false),
+            rom: None,
+            rom_src: None,
+            expand: false,
+            frame: [[0.0; 7]; 6],
+            last: None,
+            turbo: false,
+            held: HashSet::new(),
+            note: None,
+            key_queue: VecDeque::new(),
+            next_key: 0,
+            names: symbols::Names::default(),
+            follow: true,
+            view: (0x0200, 0x0200),
+            asm_at: 0x0200,
+        }
+    }
+
+    #[test]
+    fn line_assembler() {
+        let mut st = state();
+        assert_eq!(
+            assemble_into(&mut st, "300: LDX #5").unwrap(),
+            "0300  A2 05     LDX #$05"
+        );
+        assert_eq!(
+            assemble_into(&mut st, "dex").unwrap(),
+            "0302  CA        DEX"
+        );
+        let e = assemble_into(&mut st, "BNE 302").unwrap_err();
+        assert!(e.ends_with("(numbers without $ are decimal)"), "{e}");
+        assert_eq!(
+            assemble_into(&mut st, "BNE $302").unwrap(),
+            "0303  D0 FD     BNE $0302"
+        );
+        assert_eq!(
+            assemble_into(&mut st, "JMP START").unwrap(),
+            "0305  4C 4F 1C  JMP START"
+        );
+        assert_eq!(st.kim.bus.peek(0x303), 0xD0);
+        assert_eq!(st.asm_at, 0x308);
+    }
+
+    #[test]
+    fn code_view_follows_without_jumping() {
+        let mut st = state();
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/counter.asm");
+        let r = loader::load_program(&mut st.kim, &p, None);
+        loaded(&mut st, r, "");
+        // in the monitor, the view follows its address
+        assert_eq!(code_view_start(&mut st), 0x0200);
+        assert!(disasm_text(&st, 0x0200, 1).starts_with(">0200"));
+        st.kim.key_down(Key::Pad(KEY_GO));
+        st.kim.key_up(Key::Pad(KEY_GO));
+        for _ in 0..50 {
+            st.kim.run(10_007);
+            // the loop at 0209-022B stays inside the first lines shown
+            assert_eq!(code_view_start(&mut st), 0x0200, "PC {:04X}", st.kim.cpu.pc);
+        }
+        assert!(disasm_text(&st, 0x0212, 1).contains("BNE show"));
     }
 }

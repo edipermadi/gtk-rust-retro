@@ -13,7 +13,8 @@ interfaces.
 | Intel SDK-86 (1978, 8086) | [`sdk86`](sdk86/README.md) | `cargo run --release -p sdk86 -- sdk86/examples/counter.hex` |
 
 The [`retro-common`](common/src) crate holds the parts the machines
-share: the 6502 and 8080 cores, the serial terminal and the debug port.
+share: the 6502 and 8080 cores, a 6502 assembler and disassembler, the
+serial terminal, the debug port and a guided UI tour.
 
 Every machine takes `--debug PORT` to open a TCP control port on
 127.0.0.1. Through it you can press keys and switches, read the display,

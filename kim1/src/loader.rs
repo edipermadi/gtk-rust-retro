@@ -1,15 +1,85 @@
-//! Loading programs (KIM paper tape, Intel HEX, raw binary) and ROM images.
+//! Loading programs (assembly source, KIM paper tape, Intel HEX, raw
+//! binary), writing paper tape and Intel HEX, and finding ROM images.
 
 use crate::kim::Kim;
+use crate::symbols;
+use retro_common::asm6502;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Default load address for raw binaries.
 pub const DEFAULT_BIN_ADDR: u16 = 0x0200;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Default)]
 pub struct Loaded {
     pub start: u16,
     pub bytes: usize,
+    /// Labels from assembly source, for the disassembler.
+    pub labels: BTreeMap<String, u16>,
+}
+
+/// File extensions treated as 6502 assembly source.
+pub fn is_source(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(ext.as_str(), "asm" | "s" | "a65" | "src")
+}
+
+/// Assemble a source file, with the KIM-1's names predefined.
+pub fn assemble_file(path: &Path) -> Result<asm6502::Assembly, String> {
+    let src = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    asm6502::assemble(&src, &symbols::lookup).map_err(|errs| {
+        let n = errs.len();
+        let mut msg = format!("{}: {}", path.display(), errs[0]);
+        if n > 1 {
+            msg += &format!(" (and {} more)", n - 1);
+        }
+        msg
+    })
+}
+
+/// KIM-1 paper tape: 24-byte records, then `;00` with the record count.
+pub fn write_paper_tape(chunks: &[(u16, Vec<u8>)]) -> String {
+    let mut out = String::new();
+    let mut records = 0u16;
+    for (addr, data) in chunks {
+        for (i, part) in data.chunks(24).enumerate() {
+            let a = addr.wrapping_add(i as u16 * 24);
+            let mut sum = part.len() as u16 + (a >> 8) + (a & 0xFF);
+            out += &format!(";{:02X}{a:04X}", part.len());
+            for b in part {
+                out += &format!("{b:02X}");
+                sum = sum.wrapping_add(*b as u16);
+            }
+            out += &format!("{sum:04X}\n");
+            records += 1;
+        }
+    }
+    out += &format!(";00{records:04X}{records:04X}\n");
+    out
+}
+
+/// Intel HEX: 16-byte data records, then EOF.
+pub fn write_intel_hex(chunks: &[(u16, Vec<u8>)]) -> String {
+    let mut out = String::new();
+    for (addr, data) in chunks {
+        for (i, part) in data.chunks(16).enumerate() {
+            let a = addr.wrapping_add(i as u16 * 16);
+            let mut rec = vec![part.len() as u8, (a >> 8) as u8, a as u8, 0];
+            rec.extend(part);
+            rec.push(rec.iter().fold(0u8, |s, b| s.wrapping_sub(*b)));
+            out.push(':');
+            for b in rec {
+                out += &format!("{b:02X}");
+            }
+            out.push('\n');
+        }
+    }
+    out += ":00000001FF\n";
+    out
 }
 
 fn hex_byte(s: &str, i: usize) -> Result<u8, String> {
@@ -92,7 +162,13 @@ pub fn split_address(arg: &str) -> (PathBuf, Option<u16>) {
 }
 
 /// Load a program into memory and point the monitor at its first byte.
-pub fn load_program(kim: &mut Kim, path: &Path, addr: Option<u16>) -> Result<Loaded, String> {
+/// A program file's records, start address (if the file names one) and
+/// labels (from assembly source).
+#[allow(clippy::type_complexity)]
+pub fn read_program(
+    path: &Path,
+    addr: Option<u16>,
+) -> Result<(Vec<(u16, Vec<u8>)>, Option<u16>, BTreeMap<String, u16>), String> {
     let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let ext = path
         .extension()
@@ -100,7 +176,14 @@ pub fn load_program(kim: &mut Kim, path: &Path, addr: Option<u16>) -> Result<Loa
         .unwrap_or("")
         .to_ascii_lowercase();
     let first = data.iter().find(|b| !b.is_ascii_whitespace()).copied();
-    let records = if ext == "ptp" || ext == "pap" || (first == Some(b';') && ext != "bin") {
+    let mut labels = BTreeMap::new();
+    let mut entry = None;
+    let records = if is_source(path) {
+        let a = assemble_file(path)?;
+        labels = a.labels;
+        entry = a.start;
+        a.chunks
+    } else if ext == "ptp" || ext == "pap" || (first == Some(b';') && ext != "bin") {
         parse_paper_tape(&String::from_utf8_lossy(&data))?
     } else if ext == "hex" || ext == "ihx" || (first == Some(b':') && ext != "bin") {
         parse_intel_hex(&String::from_utf8_lossy(&data))?
@@ -113,6 +196,11 @@ pub fn load_program(kim: &mut Kim, path: &Path, addr: Option<u16>) -> Result<Loa
             .and_then(|(_, a)| u16::from_str_radix(a, 16).ok());
         vec![(addr.or(from_name).unwrap_or(DEFAULT_BIN_ADDR), data)]
     };
+    Ok((records, entry, labels))
+}
+
+pub fn load_program(kim: &mut Kim, path: &Path, addr: Option<u16>) -> Result<Loaded, String> {
+    let (records, entry, labels) = read_program(path, addr)?;
     if records.is_empty() {
         return Err(format!("{}: no data records", path.display()));
     }
@@ -123,9 +211,13 @@ pub fn load_program(kim: &mut Kim, path: &Path, addr: Option<u16>) -> Result<Loa
         }
         bytes += d.len();
     }
-    let start = addr.unwrap_or(records[0].0);
+    let start = addr.or(entry).unwrap_or(records[0].0);
     kim.set_point(start);
-    Ok(Loaded { start, bytes })
+    Ok(Loaded {
+        start,
+        bytes,
+        labels,
+    })
 }
 
 /// Look for the monitor ROM. Accepts a 2K image of $1800-$1FFF
@@ -169,6 +261,28 @@ pub fn find_rom(extra_dir: Option<&Path>) -> Option<(Vec<u8>, PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counter_source_matches_the_tape() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+        let a = assemble_file(&dir.join("counter.asm")).unwrap();
+        let tape = std::fs::read_to_string(dir.join("counter.ptp")).unwrap();
+        let from_tape: Vec<u8> = parse_paper_tape(&tape)
+            .unwrap()
+            .into_iter()
+            .flat_map(|r| r.1)
+            .collect();
+        assert_eq!(a.chunks, vec![(0x200, from_tape)]);
+        assert_eq!(a.start, Some(0x200));
+        // and writing it out gives the same tape back
+        assert_eq!(write_paper_tape(&a.chunks), tape);
+        let hex = parse_intel_hex(&write_intel_hex(&a.chunks)).unwrap();
+        assert_eq!(hex[0].0, 0x200);
+        assert_eq!(
+            hex.into_iter().flat_map(|r| r.1).collect::<Vec<_>>(),
+            a.chunks[0].1
+        );
+    }
 
     #[test]
     fn paper_tape() {

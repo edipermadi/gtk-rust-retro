@@ -9,7 +9,9 @@ cargo run --release -p kim1 -- kim1/examples/counter.ptp
 ```
 
 Then press **GO** (or Enter). The counter example shows a six-digit
-decimal counter through the monitor's `SCANDS` routine.
+decimal counter through the monitor's `SCANDS` routine. Its source is
+`examples/counter.asm`, which you can load the same way: the emulator
+assembles it as it loads.
 
 ## Emulated hardware
 
@@ -61,11 +63,26 @@ teletype interface isn't emulated.
 At power-on, `$17FA/$17FE` already point to `$1C00`. That makes ST and
 BRK return to the monitor, which on the real board you would set by hand.
 
+## Tour
+
+The first time the emulator opens, a short tour walks through its parts:
+the display, the keypad, the SST switch, the status line, the header
+buttons and the Code and TTY panels. Each step dims the window except
+the part it describes. Use **Next** and **Back** or the arrow keys, and
+**Esc** to close. Clicks still go through, so you can try each part as
+you read. The **?** button runs it again.
+
+The tour remembers it has been shown with an empty file,
+`~/.config/gtk-rust-retro/kim1-tour-seen`. Delete it to see the tour on
+start again.
+
 ## Loading programs
 
 Load a program with the open button, or name it on the command line as
 `kim1 file[@ADDR]`. Supported formats:
 
+- **6502 assembly** (`.asm`, `.s`, `.a65`, `.src`): assembled as it
+  loads (see below). `.END label` sets the start address,
 - **KIM paper tape** (`.ptp`): `;NNAAAA…CCCC` records,
 - **Intel HEX** (`.hex`, `.ihx`),
 - **raw binary**: loads at `$0200`, or at the address given as
@@ -73,6 +90,64 @@ Load a program with the open button, or name it on the command line as
 
 After loading, the monitor's address is set to the start of the program,
 so pressing GO runs it.
+
+## Assembler and disassembler
+
+A two-pass 6502 assembler and a disassembler are built in. Both know the
+KIM-1's names, so source can call `JSR SCANDS` or `STA POINTL` without
+defining them, and disassembly shows those names:
+
+| Kind | Names |
+|---|---|
+| Monitor routines | `SAVE` `RESET` `START` `PRTPNT` `CRLF` `PRTBYT` `GETCH` `OUTSP` `OUTCH` `AK` `SCAND` `SCANDS` `KEYIN` `GETKEY` |
+| Zero page | `PCL` `PCH` `PREG` `SPUSER` `ACC` `YREG` `XREG` (`$EF`–`$F5`), `INH` `POINTL` `POINTH` (`$F9`–`$FB`) |
+| I/O | `SAD` `PADD` `SBD` `PBDD` (`$1740`–`$1743`, the display and keypad port) |
+| Vectors | `NMIV` `RSTV` `IRQV` (`$17FA`, `$17FC`, `$17FE`) |
+
+A source file's own definitions take priority over these.
+
+**Source syntax:**
+
+```
+DELAY   = $E0           ; or DELAY EQU $E0
+        *= $0200        ; or .ORG $0200
+start   LDA #0          ; labels take an optional colon
+loop    JSR SCANDS
+        DEC DELAY
+        BNE loop
+        JMP (vector)
+vector  .WORD start     ; also .BYTE 1,"text",'c'  .TEXT "x"  .DS 4
+        .END start
+```
+
+- **Numbers:** `$hex`, `%binary`, decimal or `'c'`. As in other 6502
+  assemblers, `302` is decimal; write `$302` for hex.
+- **Expressions:** use `+ - * / & | ^`, unary `-`, `<` (low byte), `>`
+  (high byte), `*` (this address) and brackets.
+- **Zero page:** an operand known to fit in a byte by the first pass
+  uses zero-page addressing.
+- **Errors:** each one names its line.
+
+**From the command line,** without opening a window:
+
+```
+kim1 --assemble prog.asm             # print a listing and symbol table
+kim1 --assemble prog.asm prog.ptp    # ...and write paper tape (or .hex)
+kim1 --disassemble prog.ptp          # any loadable file, also prog.bin@0300
+```
+
+**In the window,** the **Code** button opens a panel:
+
+- **Disassembly:** with **Follow PC** on, it shows the code at the PC
+  while a program runs, or at the monitor's address while you step
+  through memory with `+`. A `>` marks that instruction. The view only
+  scrolls when the PC leaves the lines shown, so a running loop stays
+  still. Type an address in the box to look elsewhere.
+- **Labels:** a program loaded from source shows its own labels, as in
+  `BNE show`.
+- **Line assembler:** type an instruction and press Enter. It is stored
+  at the address shown above the box, and the address moves on. Start
+  with `0300:` to assemble somewhere else.
 
 ## Keyboard
 
@@ -120,7 +195,11 @@ ok
 | `display` | the LEDs as text, then each digit's segment byte |
 | `sst on\|off` | the single-step switch |
 | `type TEXT`, `tty` | send to the teletype, read what it printed |
-| `load PATH[@ADDR]`, `turbo on\|off` | as the buttons do |
+| `disasm [ADDR] [N]` | N instructions (16) from ADDR (the PC, or the monitor's address) |
+| `asm [ADDR:] INSTRUCTION` | assemble one line into memory, as the Code panel does |
+| `show code\|tty on\|off` | show or hide a side panel |
+| `tour [start\|next\|back\|close]` | run the tour, or say which step is shown |
+| `load PATH[@ADDR]`, `turbo on\|off` | as the buttons do (`.asm` is assembled) |
 
 Keys are queued, so `sleep` before reading the display.
 
@@ -133,5 +212,11 @@ Every machine also has `help`, `ping`, `sleep MS`, `screenshot PATH
 
 - `src/riot.rs`: 6530 I/O and timer
 - `src/kim.rs`: the machine (bus, keypad, display, built-in monitor)
-- `src/loader.rs`: program and ROM loading
-- `src/main.rs`: GTK user interface
+- `src/loader.rs`: program and ROM loading, paper tape and Intel HEX
+  output
+- `src/symbols.rs`: the KIM-1 names the assembler and disassembler know
+- `src/main.rs`: GTK user interface, the Code panel and the command
+  line tools
+
+The 6502 core, assembler and disassembler are in the shared
+[`retro-common`](../common/src) crate.
