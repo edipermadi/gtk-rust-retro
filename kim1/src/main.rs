@@ -1,5 +1,6 @@
 use retro_common::mos6502 as cpu;
 mod colour;
+mod inspect;
 mod kim;
 mod loader;
 mod riot;
@@ -39,6 +40,11 @@ const CSS: &str = r#"
 }
 .kim-code label { color: #d8e8d8; }
 .kim-code .code-pane:focus > .code-list { box-shadow: inset 0 0 0 2px #4f7fb5; }
+.kim-code .code-regs {
+    background: #10140f; font-family: monospace; font-size: 12px; padding: 4px 6px;
+}
+.kim-code .mem-pane:focus > .code-list { box-shadow: inset 0 0 0 2px #4f7fb5; }
+.kim-code .mem-info { font-family: monospace; font-size: 12px; }
 .kim-code .error { color: #ff9a8a; }
 .kim-tty textview, .kim-tty textview text {
     background: #f4f0e0; color: #202020; font-family: monospace; font-size: 13px;
@@ -79,6 +85,12 @@ struct State {
     asm_at: u16,
     /// The instruction picked in the code panel, by click or arrow keys.
     cursor: Option<u16>,
+    /// Registers at each stop, to mark what a step changed.
+    regs: inspect::RegTrack,
+    /// The memory panel.
+    mem: inspect::MemView,
+    /// Why the last change in the memory panel didn't happen.
+    mem_note: Option<String>,
 }
 
 impl State {
@@ -257,6 +269,9 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
         view: CODE_FIRST,
         asm_at: 0x0200,
         cursor: None,
+        regs: inspect::RegTrack::default(),
+        mem: inspect::MemView::default(),
+        mem_note: None,
     };
     if let Some(p) = &cfg.program {
         let (path, addr) = loader::split_address(p);
@@ -288,10 +303,15 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
         "Turbo",
         "Runs the 6502 25 times faster than its 1 MHz.",
     )));
+    let mem_btn = gtk::ToggleButton::with_label("Memory");
+    mem_btn.set_tooltip_markup(Some(&tip(
+        "Memory panel",
+        "Shows memory as hex and text. Click a byte and type hex digits to change it.",
+    )));
     let code_btn = gtk::ToggleButton::with_label("Code");
     code_btn.set_tooltip_markup(Some(&tip(
         "Code panel",
-        "Shows the disassembly around the PC and a line assembler.",
+        "Shows the registers, the disassembly around the PC and a line assembler.",
     )));
     let tty_btn = gtk::ToggleButton::with_label("TTY");
     tty_btn.set_tooltip_markup(Some(&tip(
@@ -311,7 +331,7 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
         b.set_focusable(false);
         header.pack_start(b);
     }
-    for b in [&code_btn, &tty_btn, &turbo_btn] {
+    for b in [&mem_btn, &code_btn, &tty_btn, &turbo_btn] {
         b.set_focusable(false);
         header.pack_end(b);
     }
@@ -547,6 +567,20 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
     let code_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
     code_box.add_css_class("kim-code");
     code_box.append(&view_row);
+    let regs_label = gtk::Label::builder()
+        .xalign(0.0)
+        .css_classes(["code-regs"])
+        .build();
+    regs_label.set_tooltip_markup(Some(&tip(
+        "Registers",
+        "The program counter, accumulator, index registers, stack pointer and \
+         processor status, with each flag lit when set: Negative, oVerflow, Break, \
+         Decimal, Interrupt disable, Zero, Carry. While the monitor has control these \
+         are the registers it saved at 00EF\u{2013}00F5, which GO loads back: change \
+         them there in the memory panel. After a step or a stop, what changed is \
+         highlighted.",
+    )));
+    code_box.append(&regs_label);
     // The listing takes clicks and the arrow keys, so it sits in a box that
     // can hold the keyboard focus (a plain label can't).
     let code_pane = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -698,6 +732,177 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
         code_pane.add_controller(keys);
     }
 
+    // ---- memory panel
+    let mem_entry = gtk::Entry::builder()
+        .placeholder_text("Address")
+        .max_width_chars(8)
+        .width_chars(8)
+        .build();
+    mem_entry.set_tooltip_markup(Some(&tip(
+        "Go to address",
+        "Type an address in hex and press Enter to show memory there.",
+    )));
+    let mem_follow = gtk::CheckButton::with_label("Follow monitor");
+    mem_follow.set_active(true);
+    mem_follow.set_tooltip_markup(Some(&tip(
+        "Follow monitor",
+        "Keep the monitor's address (the one on the display) in view while it has \
+         control. Clicking a byte turns this off.",
+    )));
+    let mem_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    mem_row.append(&mem_entry);
+    mem_row.append(&mem_follow);
+    let mem_view = gtk::Label::builder()
+        .xalign(0.0)
+        .yalign(0.0)
+        .css_classes(["code-list"])
+        .build();
+    let mem_pane = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    mem_pane.add_css_class("mem-pane");
+    mem_pane.set_focusable(true);
+    mem_pane.set_tooltip_markup(Some(&tip(
+        "Memory",
+        "Eight bytes a line, in hex and as text. Bright bytes have just changed; green \
+         is the monitor's address. -- marks I/O registers and addresses with nothing \
+         fitted.\n\
+         Click a byte, then:\n\
+         0\u{2013}9 A\u{2013}F  type a new value (two digits)\n\
+         \u{2190} \u{2192} \u{2191} \u{2193}  move a byte or a line\n\
+         PgUp PgDn  a screenful\n\
+         Esc  drop half a byte, or follow the monitor again",
+    )));
+    mem_pane.append(&mem_view);
+    let mem_info = gtk::Label::new(Some(" "));
+    mem_info.add_css_class("mem-info");
+    mem_info.set_xalign(0.0);
+    mem_info.set_wrap(true);
+    mem_info.set_max_width_chars(40);
+    mem_info.set_tooltip_markup(Some(&tip(
+        "Byte",
+        "The address at the cursor (or the monitor's address), its name if it has one, \
+         its value in hex and decimal, and what is there.",
+    )));
+    let mem_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    mem_box.add_css_class("kim-code");
+    mem_box.append(&mem_row);
+    mem_box.append(&mem_pane);
+    mem_box.append(&mem_info);
+    mem_box.set_visible(false);
+    {
+        let mem_box = mem_box.clone();
+        mem_btn.connect_toggled(move |b| mem_box.set_visible(b.is_active()));
+    }
+    {
+        let state = state.clone();
+        mem_follow.connect_toggled(move |b| {
+            let Ok(mut st) = state.try_borrow_mut() else {
+                return;
+            };
+            if b.is_active() {
+                st.mem.act_follow();
+            } else {
+                st.mem.follow = false;
+            }
+        });
+    }
+    // What a click or key in the memory view does; the debug port's `mem`
+    // command goes through here too.
+    let mem_act: Rc<dyn Fn(inspect::MemAct) -> Result<(), String>> = {
+        let (state, mem_follow) = (state.clone(), mem_follow.clone());
+        Rc::new(move |a| {
+            let (r, follow) = {
+                let mut st = state.borrow_mut();
+                let st = &mut *st;
+                let r = st.mem.act(&mut st.kim, a);
+                st.mem_note = r.clone().err();
+                (r, st.mem.follow)
+            };
+            if mem_follow.is_active() != follow {
+                mem_follow.set_active(follow);
+            }
+            r
+        })
+    };
+    {
+        let act = mem_act.clone();
+        mem_entry.connect_activate(move |e| {
+            match u16::from_str_radix(e.text().trim().trim_start_matches('$'), 16) {
+                Ok(a) => {
+                    e.remove_css_class("error");
+                    act(inspect::MemAct::Goto(a)).ok();
+                }
+                Err(_) => e.add_css_class("error"),
+            }
+        });
+    }
+    {
+        let click = gtk::GestureClick::new();
+        let (act, pane, label) = (mem_act.clone(), mem_pane.clone(), mem_view.clone());
+        click.connect_pressed(move |_, _, x, y| {
+            pane.grab_focus();
+            let Some(p) =
+                pane.compute_point(&label, &gtk::graphene::Point::new(x as f32, y as f32))
+            else {
+                return;
+            };
+            let (ox, oy) = label.layout_offsets();
+            let scale = gtk::pango::SCALE as f64;
+            let (inside, index, _) = label.layout().xy_to_index(
+                ((p.x() as f64 - ox as f64) * scale) as i32,
+                ((p.y() as f64 - oy as f64) * scale) as i32,
+            );
+            if !inside {
+                return;
+            }
+            let text = label.text();
+            let before = &text[..(index as usize).min(text.len())];
+            let line = before.matches('\n').count();
+            let col = before.len() - before.rfind('\n').map_or(0, |n| n + 1);
+            act(inspect::MemAct::Click(line, col)).ok();
+        });
+        mem_pane.add_controller(click);
+    }
+    {
+        let keys = gtk::EventControllerKey::new();
+        let (act, state, window) = (mem_act.clone(), state.clone(), window.clone());
+        keys.connect_key_pressed(move |_, keyval, _, mods| {
+            use gdk::Key as K;
+            use inspect::MemAct as M;
+            if mods.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK) {
+                return glib::Propagation::Proceed;
+            }
+            let page = (inspect::MEM_ROWS * inspect::MEM_COLS) as i32;
+            let row = inspect::MEM_COLS as i32;
+            let a = match keyval {
+                K::Left | K::KP_Left => M::Move(-1),
+                K::Right | K::KP_Right => M::Move(1),
+                K::Up | K::KP_Up => M::Move(-row),
+                K::Down | K::KP_Down => M::Move(row),
+                K::Page_Up | K::KP_Page_Up => M::Move(-page),
+                K::Page_Down | K::KP_Page_Down => M::Move(page),
+                K::Home | K::KP_Home => M::Follow,
+                K::BackSpace => M::Cancel,
+                K::Escape => {
+                    if state.borrow().mem.pending.is_some() {
+                        M::Cancel
+                    } else {
+                        act(M::Follow).ok();
+                        gtk::prelude::GtkWindowExt::set_focus(&window, None::<&gtk::Widget>);
+                        return glib::Propagation::Stop;
+                    }
+                }
+                _ => match keyval.to_unicode().and_then(|c| c.to_digit(16)) {
+                    Some(d) => M::Digit(d as u8),
+                    // everything else still works the keypad
+                    None => return glib::Propagation::Proceed,
+                },
+            };
+            act(a).ok();
+            glib::Propagation::Stop
+        });
+        mem_pane.add_controller(keys);
+    }
+
     let left = gtk::Box::new(gtk::Orientation::Vertical, 18);
     left.set_hexpand(true);
     left.append(&display);
@@ -707,6 +912,7 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
     board.add_css_class("kim-board");
     board.append(&left);
     board.append(&code_box);
+    board.append(&mem_box);
     board.append(&tty_box);
     let (tour, tour_layer) = Tour::new(&board);
     window.set_child(Some(&tour_layer));
@@ -727,6 +933,7 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
         };
         let (code_open, code_shut) = (show(&code_btn, true), show(&code_btn, false));
         let (tty_open, tty_shut) = (show(&tty_btn, true), show(&tty_btn, false));
+        let (mem_open, mem_shut) = (show(&mem_btn, true), show(&mem_btn, false));
         tour.set_steps(vec![
             Step::new(
                 "Welcome to the KIM-1",
@@ -796,18 +1003,37 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
             ),
             Step::new(
                 "Code panel",
-                "The Code button opens this panel. It disassembles the program around \
-                 the PC as it runs, with > on the current instruction. Below it, type \
-                 an instruction such as LDA #$01 and press Enter to store it in memory. \
-                 Click a line to put a cursor on it: the arrow keys move it, Enter \
-                 edits that instruction, and Home goes back to the PC.",
+                "The Code button opens this panel: the registers at the top, then the \
+                 program around the PC, with > on the current instruction. Below it, \
+                 type an instruction such as LDA #$01 and press Enter to store it in \
+                 memory. Click a line to put a cursor on it: the arrow keys move it, \
+                 Enter edits that instruction, and Home goes back to the PC.",
                 area(&[code_box.upcast_ref()]),
             )
             .on_enter({
-                let tty_shut = tty_shut.clone();
+                let (tty_shut, mem_shut, code_open) =
+                    (tty_shut.clone(), mem_shut.clone(), code_open.clone());
                 move || {
                     tty_shut();
+                    mem_shut();
                     code_open();
+                }
+            }),
+            Step::new(
+                "Memory panel",
+                "The Memory button opens this panel: memory as hex and text, following \
+                 the monitor's address. Bytes a program has just changed are bright. \
+                 Click a byte and type two hex digits to change it; the arrow keys and \
+                 PgUp/PgDn move around.",
+                area(&[mem_box.upcast_ref()]),
+            )
+            .on_enter({
+                let (tty_shut, code_shut, mem_open) =
+                    (tty_shut.clone(), code_shut.clone(), mem_open.clone());
+                move || {
+                    tty_shut();
+                    code_shut();
+                    mem_open();
                 }
             }),
             Step::new(
@@ -817,9 +1043,13 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
                  GETCH. It needs the built-in monitor.",
                 area(&[tty_box.upcast_ref()]),
             )
-            .on_enter(move || {
-                code_shut();
-                tty_open();
+            .on_enter({
+                let mem_shut = mem_shut.clone();
+                move || {
+                    code_shut();
+                    mem_shut();
+                    tty_open();
+                }
             }),
             Step::new(
                 "Try it",
@@ -831,19 +1061,17 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
             .on_enter(tty_shut),
         ]);
         // Put the panels back as they were.
-        let before = Rc::new(Cell::new((false, false)));
+        let panels = [code_btn.clone(), tty_btn.clone(), mem_btn.clone()];
+        let before = Rc::new(Cell::new([false; 3]));
         {
-            let (before, code_btn, tty_btn) = (before.clone(), code_btn.clone(), tty_btn.clone());
-            tour.connect_start(move || before.set((code_btn.is_active(), tty_btn.is_active())));
+            let (before, panels) = (before.clone(), panels.clone());
+            tour.connect_start(move || before.set(panels.each_ref().map(|b| b.is_active())));
         }
-        {
-            let (code_btn, tty_btn) = (code_btn.clone(), tty_btn.clone());
-            tour.connect_finish(move || {
-                let (code, tty) = before.get();
-                code_btn.set_active(code);
-                tty_btn.set_active(tty);
-            });
-        }
+        tour.connect_finish(move || {
+            for (b, on) in panels.iter().zip(before.get()) {
+                b.set_active(on);
+            }
+        });
         let t = tour.clone();
         tour_btn.connect_clicked(move |_| t.start());
         tour.take_keys(&window);
@@ -944,6 +1172,8 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
         let tty_view = tty_view.clone();
         let (code_box, code_view, asm_label) =
             (code_box.clone(), code_view.clone(), asm_label.clone());
+        let regs_label = regs_label.clone();
+        let (mem_box, mem_view, mem_info) = (mem_box.clone(), mem_view.clone(), mem_info.clone());
         display.add_tick_callback(move |da, _| {
             let mut st = state.borrow_mut();
             let now = Instant::now();
@@ -968,7 +1198,38 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
                 tty_view.scroll_mark_onscreen(&mark);
                 buf.delete_mark(&mark);
             }
+            // tracked even while hidden, so the marks are right when shown
+            let (regs, before) = {
+                let st = &mut *st;
+                st.mem.update(&st.kim, now);
+                st.regs.update(&st.kim)
+            };
+            if mem_box.is_visible() {
+                let point = st.kim.in_monitor().then(|| st.kim.point() & 0x1FFF);
+                let markup = st.mem.markup(&st.kim, point, now);
+                if mem_view.label() != markup {
+                    mem_view.set_markup(&markup);
+                }
+                let (info, bad) = match &st.mem_note {
+                    Some(n) => (n.clone(), true),
+                    None => (st.mem.info(&st.kim, &st.names), false),
+                };
+                if mem_info.text() != info {
+                    mem_info.set_text(&info);
+                }
+                if bad != mem_info.has_css_class("error") {
+                    if bad {
+                        mem_info.add_css_class("error");
+                    } else {
+                        mem_info.remove_css_class("error");
+                    }
+                }
+            }
             if code_box.is_visible() {
+                let markup = inspect::regs_markup(regs, before);
+                if regs_label.label() != markup {
+                    regs_label.set_markup(&markup);
+                }
                 code_view_start(&mut st);
                 let markup = disasm_markup(&st);
                 if code_view.label() != markup {
@@ -994,6 +1255,7 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
         let (code_btn, tty_btn) = (code_btn.clone(), tty_btn.clone());
         let tour = tour.clone();
         let code_act = code_act.clone();
+        let (mem_act, mem_btn) = (mem_act.clone(), mem_btn.clone());
         let windows = vec![("main", window.clone().upcast::<gtk::Window>())];
         let r = debug::serve(port, windows, DEBUG_HELP, move |c| {
             if c.name == "turbo" {
@@ -1032,6 +1294,57 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
                         None => "following the PC".into(),
                     });
                 }
+                "mem" => {
+                    use inspect::MemAct as M;
+                    let page = (inspect::MEM_ROWS * inspect::MEM_COLS) as i32;
+                    let row = inspect::MEM_COLS as i32;
+                    let word = c.args.first().map(|a| a.to_ascii_lowercase());
+                    let acts: Vec<M> = match word.as_deref() {
+                        None => vec![],
+                        Some("left") => vec![M::Move(-1)],
+                        Some("right") => vec![M::Move(1)],
+                        Some("up") => vec![M::Move(-row)],
+                        Some("down") => vec![M::Move(row)],
+                        Some("pgup") => vec![M::Move(-page)],
+                        Some("pgdn") => vec![M::Move(page)],
+                        Some("home") => vec![M::Follow],
+                        Some("esc") => vec![M::Cancel],
+                        Some("goto") => vec![M::Goto(c.num(1)? as u16)],
+                        Some("click") => vec![M::Click(
+                            c.num(1)? as usize,
+                            c.args
+                                .get(2)
+                                .and_then(|n| n.parse().ok())
+                                .ok_or("mem click LINE COL")?,
+                        )],
+                        Some("type") => c
+                            .arg(1)?
+                            .chars()
+                            .map(|ch| ch.to_digit(16).map(|d| M::Digit(d as u8)))
+                            .collect::<Option<_>>()
+                            .ok_or("mem type takes hex digits")?,
+                        Some(a) => {
+                            return Err(format!(
+                                "mem [goto ADDR|left|right|up|down|pgup|pgdn|home|esc|type HEX|click LINE COL], not {a}"
+                            ));
+                        }
+                    };
+                    for a in acts {
+                        mem_act(a)?;
+                    }
+                    let st = state.borrow();
+                    return Ok(match word {
+                        None => format!(
+                            "{}\n{}",
+                            st.mem.text(&st.kim),
+                            st.mem.info(&st.kim, &st.names)
+                        ),
+                        Some(_) => match st.mem.cursor {
+                            Some(c) => format!("cursor {c:04X}, top {:04X}", st.mem.top),
+                            None => format!("following the monitor, top {:04X}", st.mem.top),
+                        },
+                    });
+                }
                 "tour" => {
                     match c.args.first().map(|a| a.to_ascii_lowercase()).as_deref() {
                         Some("start") => tour.start(),
@@ -1050,7 +1363,8 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
                     let btn = match c.arg(0)?.to_ascii_lowercase().as_str() {
                         "code" => &code_btn,
                         "tty" => &tty_btn,
-                        p => return Err(format!("no panel named {p} (code, tty)")),
+                        "mem" | "memory" => &mem_btn,
+                        p => return Err(format!("no panel named {p} (code, mem, tty)")),
                     };
                     btn.set_active(c.on_off(1)?);
                     return Ok(String::new());
@@ -1221,8 +1535,11 @@ tty                      the teletype's text
 disasm [ADDR] [N]        N instructions (default 16) from ADDR (default: the
                          PC, or the monitor's address while it has control)
 asm [ADDR:] INSTRUCTION  assemble one line, at ADDR or after the last one
-show code|tty on|off     show or hide a side panel
+show code|mem|tty on|off  show or hide a side panel
 tour [start|next|back|close]  run the UI tour, or say which step is shown
+mem [goto ADDR|left|right|up|down|pgup|pgdn|home|esc|type HEX|click LINE COL]
+                         the memory panel, as its keys and clicks work; with
+                         nothing after it, the bytes shown
 code [up|down|pgup|pgdn|home|enter|line N]  move the code panel's cursor as
                          its keys and clicks do; say where it is
 load PATH[@ADDR]         load a program (.asm source is assembled)
@@ -1261,7 +1578,8 @@ fn debug_command(st: &mut State, c: &debug::Command) -> debug::Reply {
     match c.name.as_str() {
         "status" => Ok(status_text(st)),
         "regs" => {
-            let p = &st.kim.cpu;
+            // in the monitor, the program's registers are the ones it saved
+            let p = inspect::Regs::of(&st.kim);
             Ok(format!(
                 "PC={:04X} A={:02X} X={:02X} Y={:02X} SP={:02X} P={:02X}",
                 p.pc, p.a, p.x, p.y, p.sp, p.p
@@ -1730,6 +2048,9 @@ mod tests {
             view: CODE_FIRST,
             asm_at: 0x0200,
             cursor: None,
+            regs: inspect::RegTrack::default(),
+            mem: inspect::MemView::default(),
+            mem_note: None,
         }
     }
 

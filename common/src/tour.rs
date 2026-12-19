@@ -360,6 +360,8 @@ impl Tour {
             ws.iter()
                 .filter(|w| w.is_visible())
                 .filter_map(|x| x.compute_bounds(&t.overlay))
+                // a panel just opened has no size until it's laid out
+                .filter(|r| r.width() > 0.0 && r.height() > 0.0)
                 .reduce(|a, b| a.union(&b))
         };
         let area = |target: &Target| match target {

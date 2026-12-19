@@ -177,7 +177,7 @@ impl KimBus {
         self.mem[(addr & 0x1FFF) as usize] = value;
     }
 
-    fn is_ram(&self, a: u16) -> bool {
+    pub fn is_ram(&self, a: u16) -> bool {
         a < 0x0400 || (0x1780..0x1800).contains(&a) || (self.expanded_ram && a < 0x1400)
     }
 

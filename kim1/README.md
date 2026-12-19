@@ -167,11 +167,40 @@ another program stays plain, as it does when `NO_COLOR` is set.
 - **Disassembly:** the range is always read from `$0200`, so moving up a
   line is exact. If the cursor or the PC lands inside an instruction (on
   an operand, say), a line starts there.
+- **Registers:** the strip at the top shows PC, A, X, Y, SP and P, with
+  each flag lit when set. While a program runs these are the CPU's own.
+  While the monitor has control they're the ones it saved at
+  `$EF`–`$F5`, which GO loads back, so change them there to change what
+  GO resumes with. After a step or a stop, the values that changed are
+  highlighted.
 - **Colours:** mnemonics, numbers, names and registers each have their
   own colour, and a bar marks the current instruction.
 - **Line assembler:** type an instruction and press Enter. It is stored
   at the address shown above the box, and the address moves on. Start
   with `0300:` to assemble somewhere else.
+
+## Memory panel
+
+The **Memory** button opens a hex dump: 24 lines of 8 bytes, with the
+same bytes as text. With **Follow monitor** on, it keeps the monitor's
+address (the one on the display, marked green) in view while the
+monitor has control. Bytes a program changed are bright: for a second
+while it runs, and until it next starts once it stops.
+
+Click a byte to put the cursor (blue) on it, then:
+
+| Key | Does |
+|---|---|
+| 0–9, A–F | type a new value, two digits a byte; the cursor moves on |
+| ← → ↑ ↓ | a byte, or a line |
+| Page Up, Page Down | a screenful |
+| Esc | drop a half-typed byte, or follow the monitor again |
+
+Type an address in the box to jump there. The line under the dump names
+the byte at the cursor and what's at that address. Only RAM can be
+changed. The 6530s' I/O registers show as `--`, because reading them
+has side effects (it clears the timer's flag), and so do addresses with
+nothing fitted.
 
 ## Keyboard
 
@@ -213,7 +242,7 @@ ok
 
 | Command | Does |
 |---|---|
-| `status`, `regs` | the status line, the CPU registers |
+| `status`, `regs` | the status line, the program's registers (the saved ones while the monitor has control) |
 | `peek ADDR [LEN]`, `poke ADDR BYTE...` | read or write memory |
 | `key NAME...` | press keys 0.15 s apart (emulated time): `0`–`F`, `AD`, `DA`, `+`, `GO`, `PC`, `ST`, `RS` |
 | `display` | the LEDs as text, then each digit's segment byte |
@@ -221,7 +250,8 @@ ok
 | `type TEXT`, `tty` | send to the teletype, read what it printed |
 | `disasm [ADDR] [N]` | N instructions (16) from ADDR (the PC, or the monitor's address) |
 | `asm [ADDR:] INSTRUCTION` | assemble one line into memory, as the Code panel does |
-| `show code\|tty on\|off` | show or hide a side panel |
+| `show code\|mem\|tty on\|off` | show or hide a side panel |
+| `mem [goto ADDR\|left\|right\|up\|down\|pgup\|pgdn\|home\|esc\|type HEX\|click LINE COL]` | work the memory panel as its keys and clicks do; on its own, print the bytes shown |
 | `code [up\|down\|pgup\|pgdn\|home\|enter\|line N]` | move the Code panel's cursor as its keys and clicks do (`line 0` is the top line), and say where it is |
 | `tour [start\|next\|back\|close]` | run the tour, or say which step is shown |
 | `load PATH[@ADDR]`, `turbo on\|off` | as the buttons do (`.asm` is assembled) |
@@ -239,6 +269,7 @@ Every machine also has `help`, `ping`, `sleep MS`, `screenshot PATH
 - `src/kim.rs`: the machine (bus, keypad, display, built-in monitor)
 - `src/loader.rs`: program and ROM loading, paper tape and Intel HEX
   output
+- `src/inspect.rs`: the register and memory views
 - `src/colour.rs`: syntax colours for the Code panel and the terminal
 - `src/symbols.rs`: the KIM-1 names the assembler and disassembler know
 - `src/main.rs`: GTK user interface, the Code panel and the command
