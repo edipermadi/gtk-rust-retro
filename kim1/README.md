@@ -159,10 +159,14 @@ another program stays plain, as it does when `NO_COLOR` is set.
   | Enter | edit this instruction: the line assembler opens with it filled in. Press Enter there to store the change, and the cursor moves on to the next instruction |
   | Home, Esc | drop the cursor and follow the PC again |
 
-  Other keys still work the keypad. Going up is a guess, because 6502
-  instructions are 1 to 3 bytes long. Above the lines shown, the
-  disassembler starts a little earlier and keeps the start that lines up
-  with the instruction below.
+  Other keys still work the keypad.
+- **Range:** the listing covers `$0200`–`$03FF`, the RAM free for
+  programs (zero page and the stack are below it). Scrolling, the cursor
+  and the address box stay inside this range. Following a PC outside it
+  leaves the view where it is.
+- **Disassembly:** the range is always read from `$0200`, so moving up a
+  line is exact. If the cursor or the PC lands inside an instruction (on
+  an operand, say), a line starts there.
 - **Colours:** mnemonics, numbers, names and registers each have their
   own colour, and a bar marks the current instruction.
 - **Line assembler:** type an instruction and press Enter. It is stored

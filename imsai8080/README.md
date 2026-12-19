@@ -64,6 +64,19 @@ DEPOSIT. Set `AA` and push DEP NEXT, and do the same for `D3`, `FF` and
 `76`. Then set the switches back to 0, push EXAMINE, then RUN. The output
 LEDs show `AA`, and HLTA lights.
 
+## Tour
+
+The first time the emulator opens, a short tour walks through its parts:
+the address, data, output and status lights, the address/data paddles,
+the control paddles, the status line and the header buttons. Each step
+dims the window except the part it describes. Use **Next** and **Back**
+or the arrow keys, and **Esc** to close. Clicks still go through, so you
+can try each part as you read. The **?** button runs it again.
+
+The tour remembers it has been shown with an empty file,
+`~/.config/gtk-rust-retro/imsai8080-tour-seen`. Delete it to see the tour
+on start again.
+
 ## Loading programs
 
 Load a program with the open button, or name it on the command line as
@@ -125,6 +138,7 @@ ok
 | `lights` | the panel lights (`1` lit, `~` glowing, `0` dark) |
 | `type TEXT`, `screen` | send to the serial port, read the terminal's text |
 | `load PATH[@ADDR]`, `turbo on\|off` | as the buttons do |
+| `tour [start\|next\|back\|close]` | run the tour, or say which step is shown |
 
 `screenshot PATH terminal` saves the terminal window.
 

@@ -12,3 +12,24 @@ pub mod mos6502;
 pub mod terminal;
 /// A guided tour of a window's parts.
 pub mod tour;
+
+/// Tooltip markup: the part's name in bold, then what it does. Both are
+/// plain text (escaped here).
+pub fn tip(name: &str, text: &str) -> String {
+    format!(
+        "<b>{}</b>\n{}",
+        gtk::glib::markup_escape_text(name),
+        gtk::glib::markup_escape_text(text)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn tip_is_valid_markup() {
+        let t = super::tip("A & <B>", "Stops at \\ and says \"hi\" < 3");
+        let (_, plain, _) = gtk::pango::parse_markup(&t, '\0').expect(&t);
+        assert_eq!(plain, "A & <B>\nStops at \\ and says \"hi\" < 3");
+        assert!(t.starts_with("<b>A &amp; &lt;B&gt;</b>\n"));
+    }
+}

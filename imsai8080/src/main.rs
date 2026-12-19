@@ -2,12 +2,13 @@ use retro_common::i8080 as cpu;
 mod loader;
 mod machine;
 mod panel;
-use retro_common::{debug, terminal};
+use retro_common::tour::{Step, Target, Tour};
+use retro_common::{debug, terminal, tip};
 
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 use machine::{Imsai, Panel};
-use panel::Hit;
+use panel::{Hit, Part};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Instant;
@@ -149,18 +150,42 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
     // ---- header bar
     let header = gtk::HeaderBar::new();
     let open_btn = gtk::Button::from_icon_name("document-open-symbolic");
-    open_btn.set_tooltip_text(Some("Load program (Intel HEX or binary)"));
+    open_btn.set_tooltip_markup(Some(&tip(
+        "Load program",
+        "Loads an Intel HEX (.hex) or raw binary file into memory and stops the processor at its start. A binary loads at 0000h, or at ADDR if the file is named name@ADDR.bin.",
+    )));
     let power_btn = gtk::Button::from_icon_name("system-shutdown-symbolic");
-    power_btn.set_tooltip_text(Some("Power cycle (clears memory)"));
+    power_btn.set_tooltip_markup(Some(&tip(
+        "Power cycle",
+        "Switches the computer off and on: memory and the terminal are cleared. The address/data switches stay where they are.",
+    )));
     let turbo_btn = gtk::ToggleButton::with_label("Turbo");
-    turbo_btn.set_tooltip_text(Some("Run the CPU 25x faster than 2 MHz"));
+    turbo_btn.set_tooltip_markup(Some(&tip(
+        "Turbo",
+        "Runs the 8080 25 times faster than its real 2 MHz, for long programs.",
+    )));
     let upper_btn = gtk::ToggleButton::with_label("ABC");
     upper_btn.set_active(true);
-    upper_btn.set_tooltip_text(Some("Send letters typed on the terminal as upper case"));
+    upper_btn.set_tooltip_markup(Some(&tip(
+        "Upper case (caps lock)",
+        "When on, letters you type are sent to the computer as capitals, as most software of the time expects.",
+    )));
     let term_btn = gtk::ToggleButton::with_label("Terminal");
     term_btn.set_active(true);
-    term_btn.set_tooltip_text(Some("Show the serial terminal window"));
-    for b in [open_btn.upcast_ref::<gtk::Widget>(), power_btn.upcast_ref()] {
+    term_btn.set_tooltip_markup(Some(&tip(
+        "Terminal",
+        "Shows or hides the window with the serial terminal (the screen and keyboard attached to the IMSAI).",
+    )));
+    let tour_btn = gtk::Button::with_label("?");
+    tour_btn.set_tooltip_markup(Some(&tip(
+        "Tour",
+        "A short walk through the front panel and the buttons.",
+    )));
+    for b in [
+        open_btn.upcast_ref::<gtk::Widget>(),
+        power_btn.upcast_ref(),
+        tour_btn.upcast_ref(),
+    ] {
         b.set_focusable(false);
         header.pack_start(b);
     }
@@ -175,6 +200,15 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
     panel.set_content_width(panel::WIDTH);
     panel.set_content_height(panel::HEIGHT);
     panel.add_css_class("imsai-panel");
+    // Each paddle and light has its own tooltip, found like a click.
+    panel.set_has_tooltip(true);
+    panel.connect_query_tooltip(|_, x, y, keyboard, tooltip| {
+        let part = (!keyboard)
+            .then(|| panel::describe(x as f64, y as f64))
+            .flatten();
+        tooltip.set_markup(Some(&part.unwrap_or_else(panel::overview)));
+        true
+    });
     {
         let state = state.clone();
         panel.set_draw_func(move |_, cr, _, _| {
@@ -231,9 +265,10 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
     crt.set_content_height(th);
     crt.set_halign(gtk::Align::Center);
     crt.add_css_class("imsai-crt");
-    crt.set_tooltip_text(Some(
-        "Serial terminal (SIO-2 at ports 02h/03h). Ctrl+Shift+V pastes.",
-    ));
+    crt.set_tooltip_markup(Some(&tip(
+        "Serial terminal",
+        "An 80x24 terminal on the SIO-2 serial board (ports 02h/03h; the MITS-style ports 00h/01h and 10h/11h work too).\nKeyboard: typing in either window goes to the serial port; Ctrl+letter sends a control code; Ctrl+Shift+V pastes.",
+    )));
     {
         let state = state.clone();
         crt.set_draw_func(move |da, cr, _, _| {
@@ -275,12 +310,29 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
     status.add_css_class("imsai-status");
     status.set_xalign(0.0);
     status.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    status.set_tooltip_markup(Some(&tip(
+        "Status",
+        "RUN or STOP, the 8080 registers (PC, A, BC, DE, HL, SP), HALT when halted, and the RAM fitted. The second line is the last message.",
+    )));
 
     let board = gtk::Box::new(gtk::Orientation::Vertical, 12);
     board.add_css_class("imsai-board");
     board.append(&panel);
     board.append(&status);
-    window.set_child(Some(&board));
+    let (tour, tour_layer) = Tour::new(&board);
+    window.set_child(Some(&tour_layer));
+    {
+        let buttons = [
+            open_btn.clone().upcast(),
+            power_btn.clone().upcast(),
+            turbo_btn.clone().upcast(),
+            term_btn.clone().upcast(),
+        ];
+        tour.set_steps(tour_steps(&panel, &status, buttons.map(Target::Header)));
+        let t = tour.clone();
+        tour_btn.connect_clicked(move |_| t.start());
+        tour.take_keys(&window);
+    }
 
     // ---- keyboard goes to the serial port, from either window
     for target in [window.upcast_ref::<gtk::Window>(), &term_win] {
@@ -402,6 +454,7 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
 
     if let Some(port) = cfg.debug {
         let (state, turbo_btn) = (state.clone(), turbo_btn.clone());
+        let tour = tour.clone();
         let windows = vec![
             ("panel", window.clone().upcast::<gtk::Window>()),
             ("terminal", term_win.clone()),
@@ -411,6 +464,9 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
                 // through the button, which updates the state itself
                 turbo_btn.set_active(c.on_off(0)?);
                 return Ok(String::new());
+            }
+            if c.name == "tour" {
+                return tour_command(&tour, c);
             }
             debug_command(&mut state.borrow_mut(), c)
         });
@@ -423,6 +479,122 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
     if term_btn.is_active() {
         term_win.present();
     }
+    // The first time, the tour starts by itself.
+    tour.first_run("imsai8080");
+}
+
+/// The tour's steps. `buttons` points at the header buttons: load,
+/// power, turbo and terminal.
+fn tour_steps(panel: &gtk::DrawingArea, status: &gtk::Label, buttons: [Target; 4]) -> Vec<Step> {
+    let part = |p: Part| Target::Region(panel.clone().upcast(), panel::region(p));
+    let [load, power, turbo, terminal] = buttons;
+    vec![
+        Step::new(
+            "Welcome to the IMSAI 8080",
+            "This short tour shows the parts of the emulator. Use Next and Back, \
+             or the arrow keys; Esc or \u{d7} closes it. Everything keeps working while \
+             you read, so try things as you go.",
+            Target::Center,
+        ),
+        Step::new(
+            "Address lights",
+            "A15\u{2013}A0 show the address on the bus: while stopped, the address \
+             being examined, which is where the program goes on.",
+            part(Part::AddressLights),
+        ),
+        Step::new(
+            "Output and data lights",
+            "On the right, D7\u{2013}D0 show the byte on the data bus: while stopped, \
+             the byte at the address shown. On the left, the programmed output \
+             lights show the last byte a program sent with OUT 0FFh; a 0 bit \
+             lights the lamp.",
+            part(Part::OutputDataLights),
+        ),
+        Step::new(
+            "Status lights",
+            "What the 8080 is doing: MEMR (reading memory), HLTA (halted), INTE \
+             (interrupts on), and more. RUN is lit while a program runs, WAIT while \
+             stopped. Hover over a light to see what it means.",
+            part(Part::StatusLights),
+        ),
+        Step::new(
+            "Address and data paddles",
+            "Click a paddle to flip it; up is 1. All 16 set an address for EXAMINE, \
+             and 7\u{2013}0 set the byte for DEPOSIT. A program can read 15\u{2013}8, \
+             the sense switches, with IN 0FFh.",
+            part(Part::Switches),
+        ),
+        Step::new(
+            "Stop, run and single step",
+            "These paddles spring back. Click the top half to push one up, the \
+             bottom half to push it down. STOP halts the processor; RUN starts it \
+             from the address shown. SINGLE STEP runs one instruction while stopped.",
+            part(Part::RunControls),
+        ),
+        Step::new(
+            "Examine, deposit and reset",
+            "EXAMINE goes to the address on the paddles and shows the byte there; \
+             EXAM NEXT steps on. DEPOSIT stores paddles 7\u{2013}0 at the address \
+             shown; DEP NEXT steps on first. These work only while stopped. RESET \
+             restarts at 0000h and keeps memory; EXT CLR clears the I/O boards.",
+            part(Part::MemoryControls),
+        ),
+        Step::new(
+            "Status line",
+            "RUN or STOP, the 8080's registers, HALT when halted, and the RAM \
+             fitted. The second line is the last message, such as what was loaded.",
+            Target::Area(vec![status.clone().upcast()]),
+        ),
+        Step::new(
+            "Load a program",
+            "Loads an Intel HEX (.hex) or binary file and stops at its start, so \
+             RUN runs it. Try examples/chaser.hex.",
+            load,
+        ),
+        Step::new(
+            "Power",
+            "Switches the computer off and on: memory and the terminal are \
+             cleared. The paddles stay where they are.",
+            power,
+        ),
+        Step::new(
+            "Turbo and caps lock",
+            "Turbo runs the 8080 25 times faster than its 2 MHz. ABC, beside it, \
+             sends the letters you type as capitals, as most software of the time \
+             expects.",
+            turbo,
+        ),
+        Step::new(
+            "Terminal",
+            "Shows or hides the terminal: its own window, as the real one stood \
+             beside the computer. Typing in either window goes to the serial port.",
+            terminal,
+        ),
+        Step::new(
+            "Try it",
+            "Put all paddles down and push EXAMINE: the address lights show 0000. \
+             Set 01110110 (76h, HLT) on paddles 7\u{2013}0 and push DEPOSIT: the data \
+             lights show it. Push RUN, and HLTA lights.\n\
+             The ? button runs this tour again.",
+            Target::Center,
+        ),
+    ]
+}
+
+/// `tour [start|next|back|close]` on the debug port.
+fn tour_command(tour: &Tour, c: &debug::Command) -> debug::Reply {
+    match c.args.first().map(|a| a.to_ascii_lowercase()).as_deref() {
+        Some("start") => tour.start(),
+        Some("next") => tour.next(),
+        Some("back") => tour.back(),
+        Some("close") => tour.close(),
+        None | Some("status") => {}
+        Some(a) => return Err(format!("tour start|next|back|close, not {a}")),
+    }
+    Ok(match tour.current() {
+        Some((i, n, title)) => format!("step {} of {n}: {title}", i + 1),
+        None => "not running".into(),
+    })
 }
 
 /// A control paddle pushed up (`up`) or down.
@@ -500,7 +672,8 @@ lights                   the panel lights (1 lit, ~ glowing, 0 dark)
 type TEXT                send TEXT to the serial port (\\r \\n \\e \\xHH)
 screen                   the terminal's text
 load PATH[@ADDR]         load a program
-turbo on|off             run 25x faster";
+turbo on|off             run 25x faster
+tour [start|next|back|close]  run the UI tour, or say which step is shown";
 
 /// A control switch by the name on either side of it ("exam next",
 /// "examine-next" and "EXAMINE_NEXT" all work).

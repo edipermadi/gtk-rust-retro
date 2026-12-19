@@ -6,7 +6,8 @@ mod screen;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 use machine::{Apple1, CPU_HZ};
-use retro_common::debug;
+use retro_common::tour::{Step, Target, Tour};
+use retro_common::{debug, tip};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -181,20 +182,43 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
     // ---- header bar
     let header = gtk::HeaderBar::new();
     let open_btn = gtk::Button::from_icon_name("document-open-symbolic");
-    open_btn.set_tooltip_text(Some("Load program (hex text, Intel HEX or binary)"));
+    open_btn.set_tooltip_markup(Some(&tip(
+        "Load a program",
+        "Monitor hex text (.txt), Intel HEX or binary. Then run it from the monitor, \
+         for example with 280R.",
+    )));
     let power_btn = gtk::Button::from_icon_name("system-shutdown-symbolic");
-    power_btn.set_tooltip_text(Some("Power cycle (clears memory)"));
+    power_btn.set_tooltip_markup(Some(&tip(
+        "Power",
+        "Switches the Apple-1 off and on again, which clears memory.",
+    )));
     let reset_btn = gtk::Button::with_label("Reset");
-    reset_btn.set_tooltip_text(Some("The RESET key: back to the monitor (F12)"));
+    reset_btn.set_tooltip_markup(Some(&tip(
+        "RESET key",
+        "Stops the program and returns to the monitor's \\ prompt. Memory is kept.\nKeyboard: F12",
+    )));
     let clear_btn = gtk::Button::with_label("Clear Screen");
-    clear_btn.set_tooltip_text(Some("The CLEAR SCREEN key (F11)"));
+    clear_btn.set_tooltip_markup(Some(&tip(
+        "CLEAR SCREEN key",
+        "Clears the display, as the real key does. The program keeps running.\nKeyboard: F11",
+    )));
     let turbo_btn = gtk::ToggleButton::with_label("Turbo");
-    turbo_btn.set_tooltip_text(Some("Run 25x faster, display included"));
+    turbo_btn.set_tooltip_markup(Some(&tip(
+        "Turbo",
+        "Runs the 6502 25 times faster than its 1 MHz. The display speeds up too: \
+         the real one prints about 60 characters a second.",
+    )));
+    let tour_btn = gtk::Button::with_label("?");
+    tour_btn.set_tooltip_markup(Some(&tip(
+        "Tour",
+        "A short walk through the parts of the emulator.",
+    )));
     for b in [
         open_btn.upcast_ref::<gtk::Widget>(),
         power_btn.upcast_ref(),
         reset_btn.upcast_ref(),
         clear_btn.upcast_ref(),
+        tour_btn.upcast_ref(),
     ] {
         b.set_focusable(false);
         header.pack_start(b);
@@ -209,9 +233,12 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
     crt.set_content_width(w);
     crt.set_content_height(h);
     crt.add_css_class("a1-crt");
-    crt.set_tooltip_text(Some(
-        "Type here. Backspace sends _ (the monitor's rub-out); Ctrl+Shift+V pastes.",
-    ));
+    crt.set_tooltip_markup(Some(&tip(
+        "Display and keyboard",
+        "40 columns by 24 lines, upper case only, as on the Apple-1. Type to send keys: \
+         letters go in as capitals, Backspace sends _ (the monitor's rub-out), \
+         and Ctrl+Shift+V pastes text as if typed.",
+    )));
     let started = Instant::now();
     {
         let state = state.clone();
@@ -224,6 +251,11 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
     // Open the window with the real two-line text, so it's sized for it.
     let status = gtk::Label::new(Some(&status_text(&state.borrow())));
     status.add_css_class("a1-status");
+    status.set_tooltip_markup(Some(&tip(
+        "Status",
+        "The memory fitted, which monitor is in use or the PC of the running program, \
+         and the last message.",
+    )));
     status.set_xalign(0.0);
     status.set_ellipsize(gtk::pango::EllipsizeMode::End);
     status.set_max_width_chars(60);
@@ -232,7 +264,78 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
     board.add_css_class("a1-board");
     board.append(&crt);
     board.append(&status);
-    window.set_child(Some(&board));
+    let (tour, tour_layer) = Tour::new(&board);
+    window.set_child(Some(&tour_layer));
+    tour.set_steps(vec![
+        Step::new(
+            "Welcome to the Apple-1",
+            "This short tour shows the parts of the emulator. Use Next and Back, or the \
+             arrow keys; Esc or \u{d7} closes it. Everything keeps working while you read, \
+             so try things as you go.",
+            Target::Center,
+        ),
+        Step::new(
+            "Display and keyboard",
+            "40 columns by 24 lines of upper-case text, printed at the Apple-1's own pace \
+             of 60 characters a second. Type to send keys: Backspace is _ (the monitor's \
+             rub-out), and Ctrl+Shift+V pastes text as if typed.",
+            Target::Area(vec![crt.clone().upcast()]),
+        ),
+        Step::new(
+            "The monitor",
+            "The \\ prompt is the monitor. Type an address to see a byte (0280), a range to \
+             see many (0280.028F), an address, a colon and bytes to store them \
+             (0280: A9 00), or an address and R to run a program there (0280R). \
+             End each line with Return.",
+            Target::Area(vec![crt.clone().upcast()]),
+        ),
+        Step::new(
+            "Status line",
+            "The memory fitted, which monitor is in use or the PC of a running program, \
+             and the last message.",
+            Target::Area(vec![status.clone().upcast()]),
+        ),
+        Step::new(
+            "Load a program",
+            "Opens monitor hex text (.txt), Intel HEX or binary files. Then run the program \
+             from the monitor, for example with 280R.",
+            Target::Header(open_btn.clone().upcast()),
+        ),
+        Step::new(
+            "Power",
+            "Switches the Apple-1 off and on again, which clears memory.",
+            Target::Header(power_btn.clone().upcast()),
+        ),
+        Step::new(
+            "RESET",
+            "The Apple-1's RESET key: stops the program and returns to the monitor's \\ \
+             prompt. Memory is kept. Keyboard: F12.",
+            Target::Header(reset_btn.clone().upcast()),
+        ),
+        Step::new(
+            "CLEAR SCREEN",
+            "The CLEAR SCREEN key: clears the display. The program keeps running. \
+             Keyboard: F11.",
+            Target::Header(clear_btn.clone().upcast()),
+        ),
+        Step::new(
+            "Turbo",
+            "Runs the 6502 25 times faster than its 1 MHz, printing included.",
+            Target::Header(turbo_btn.clone().upcast()),
+        ),
+        Step::new(
+            "Try it",
+            "Type 0280: A9 C1 20 EF FF 4C 1F FF and Return to store a tiny program, then \
+             0280R and Return to run it. It prints A with the monitor's ECHO routine and \
+             goes back to the monitor.\nThe ? button runs this tour again.",
+            Target::Center,
+        ),
+    ]);
+    {
+        let t = tour.clone();
+        tour_btn.connect_clicked(move |_| t.start());
+    }
+    tour.take_keys(&window);
 
     // ---- keyboard
     let keys = gtk::EventControllerKey::new();
@@ -341,9 +444,23 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
     }
 
     if let Some(port) = cfg.debug {
-        let (state, turbo_btn) = (state.clone(), turbo_btn.clone());
+        let (state, turbo_btn, tour) = (state.clone(), turbo_btn.clone(), tour.clone());
         let windows = vec![("main", window.clone().upcast::<gtk::Window>())];
         let r = debug::serve(port, windows, DEBUG_HELP, move |c| {
+            if c.name == "tour" {
+                match c.args.first().map(|a| a.to_ascii_lowercase()).as_deref() {
+                    Some("start") => tour.start(),
+                    Some("next") => tour.next(),
+                    Some("back") => tour.back(),
+                    Some("close") => tour.close(),
+                    None | Some("status") => {}
+                    Some(a) => return Err(format!("tour start|next|back|close, not {a}")),
+                }
+                return Ok(match tour.current() {
+                    Some((i, n, title)) => format!("step {} of {n}: {title}", i + 1),
+                    None => "not running".into(),
+                });
+            }
             if c.name == "turbo" {
                 // through the button, which updates the state itself
                 turbo_btn.set_active(c.on_off(0)?);
@@ -357,6 +474,8 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
     }
 
     window.present();
+    // The first time, the tour starts by itself.
+    tour.first_run("apple1");
 }
 
 fn paste(window: &gtk::ApplicationWindow, state: &Rc<RefCell<State>>) {
@@ -403,7 +522,8 @@ screen                   the display's text
 reset                    the RESET key
 clear                    the CLEAR SCREEN key
 load PATH[@ADDR]         load a program
-turbo on|off             run 25x faster";
+turbo on|off             run 25x faster
+tour [start|next|back|close]  run the UI tour, or say which step is shown";
 
 fn debug_command(st: &mut State, c: &debug::Command) -> debug::Reply {
     match c.name.as_str() {

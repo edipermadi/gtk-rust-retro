@@ -83,6 +83,19 @@ Keypad commands:
 The command keys work from any state. The keypad layout follows the
 SDK-85. The display messages are the built-in monitor's own.
 
+## Tour
+
+The first time the emulator opens, a short tour walks through its parts:
+the display, the keypad keys in groups, the SID switch and SOD LED,
+the status line and the header buttons. Each step dims the window except the part it describes. Use
+**Next** and **Back** or the arrow keys, and **Esc** to close. Clicks
+still go through, so you can try each part as you read. The **?**
+button runs it again.
+
+The tour remembers it has been shown with an empty file,
+`~/.config/gtk-rust-retro/sdk85-tour-seen`. Delete it to see the tour on
+start again.
+
 ## Loading programs
 
 Load a program with the open button, or name it on the command line as
@@ -140,6 +153,7 @@ ok
 | `key NAME...` | press keys: `0`–`F`, `exec` (`.`), `next` (`,`), `go`, `subst`, `exam`, `step`, `reset`, `vect`. Replies with the display. |
 | `display` | the LEDs as text, then each digit's segment byte |
 | `sid on\|off` | the SID switch |
+| `tour [start\|next\|back\|close]` | run the tour, or say which step is shown |
 | `load PATH[@ADDR]`, `turbo on\|off` | as the buttons do |
 
 Every machine also has `help`, `ping`, `sleep MS`, `screenshot PATH

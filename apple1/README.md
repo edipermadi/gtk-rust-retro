@@ -12,6 +12,19 @@ The screen shows `\`, the monitor's prompt. Type `R` and Return to run
 the loaded program. `examples/charset.txt` prints every character the
 Apple-1 can show, at the terminal's own pace; press Reset to stop it.
 
+## Tour
+
+The first time the emulator opens, a short tour walks through the
+screen and the monitor's commands, the status line and the header
+buttons. It ends with a tiny program to type in and run. Use **Next**
+and **Back** or the arrow keys, and **Esc** to close. The **?** button
+runs it again. Hover over any part of the window for a tooltip saying
+what it is.
+
+The tour remembers it has been shown with an empty file,
+`~/.config/gtk-rust-retro/apple1-tour-seen`. Delete it to see the tour
+on start again.
+
 ## Emulated hardware
 
 - **MOS 6502** at 1.023 MHz: the KIM-1's core, shared in
@@ -133,6 +146,7 @@ ok
 | `screen` | the display's text |
 | `reset`, `clear` | the RESET and CLEAR SCREEN keys |
 | `load PATH[@ADDR]`, `turbo on\|off` | as the buttons do |
+| `tour [start\|next\|back\|close]` | run the tour, or say which step is shown |
 
 Every machine also has `help`, `ping`, `sleep MS`, `screenshot PATH`
 (saves a PNG) and `quit`. Numbers are hex (`2000`, `$2000`, `2000h`,

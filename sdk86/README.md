@@ -68,6 +68,19 @@ documentation without access to the original ROM, so details may differ
 from the real board. The display messages are the built-in monitor's
 own.
 
+## Tour
+
+The first time the emulator opens, a short tour walks through its parts:
+the display, the keypad keys in groups, the status line, the header
+buttons and the serial terminal. Each step dims the window except the part it describes. Use
+**Next** and **Back** or the arrow keys, and **Esc** to close. Clicks
+still go through, so you can try each part as you read. The **?**
+button runs it again.
+
+The tour remembers it has been shown with an empty file,
+`~/.config/gtk-rust-retro/sdk86-tour-seen`. Delete it to see the tour on
+start again.
+
 ## Loading programs
 
 Load a program with the open button, or name it on the command line as
@@ -115,6 +128,7 @@ ok
 | `key NAME...` | press keys: `0`–`F`, `exec` (`.`), `next` (`,`), `+`, `-`, `:`, `reg`, `reset`, `intr`. Replies with the display. |
 | `display` | the LEDs as text, then each digit's segment byte |
 | `type TEXT`, `screen` | send to the serial port, read the terminal's text |
+| `tour [start\|next\|back\|close]` | run the tour, or say which step is shown |
 | `load PATH[@[SEG:]OFF]`, `turbo on\|off` | as the buttons do |
 
 Every machine also has `help`, `ping`, `sleep MS`, `screenshot PATH

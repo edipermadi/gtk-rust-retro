@@ -2,12 +2,13 @@ mod cpu;
 mod loader;
 mod machine;
 mod monitor;
-use retro_common::{debug, terminal};
+use retro_common::tour::{Step, Target, Tour};
+use retro_common::{debug, terminal, tip};
 
 use gtk::prelude::*;
 use gtk::{cairo, gdk, gio, glib};
 use machine::{CPU_HZ, Key, Sdk86};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Instant;
 use terminal::Screen;
@@ -106,6 +107,95 @@ fn map_key(keyval: gdk::Key) -> Option<Key> {
     Some(k)
 }
 
+/// What a keypad key does in the monitor, and the PC keys that press it
+/// (as in [`map_key`]).
+fn key_tip(key: Key) -> String {
+    let (name, what, keys) = match key {
+        Key::Reset => (
+            "RESET: system reset",
+            "Resets the 8086 into the monitor. Memory is kept.",
+            "F12",
+        ),
+        Key::Intr => (
+            "INTR: interrupt",
+            "Interrupts the running program (NMI) and returns to the monitor, showing where it stopped.",
+            "Esc",
+        ),
+        Key::Plus => (
+            "+: add",
+            "Adds the next value you type to the one before, e.g. 100+20 gives 120.",
+            "+ or =",
+        ),
+        Key::Minus => (
+            "−: subtract",
+            "Subtracts the next value you type from the one before. While examining memory, steps back to the previous location.",
+            "-",
+        ),
+        Key::Colon => (
+            ": segment",
+            "Separates segment from offset: the value typed so far becomes the segment (otherwise CS is used).",
+            ": or ;",
+        ),
+        Key::Reg => (
+            "REG: register value",
+            "Then press a register key (AX-FL) to type that register's value into the field.",
+            "R",
+        ),
+        Key::Next => (
+            ", NEXT",
+            "Ends a field and moves on to the next field, memory location or register. In ST, runs one instruction.",
+            "Comma or Space",
+        ),
+        Key::Exec => (
+            ". EXEC",
+            "Finishes the command and returns to the prompt. After GO, runs the program.",
+            "Period or Enter",
+        ),
+        Key::Hex(d) => {
+            let c = format!("{d:X}");
+            let cmd = match d {
+                0 => "EB: examine and change bytes of memory",
+                1 => "ER: examine and change registers",
+                2 => "GO: run a program, with an optional breakpoint after NEXT",
+                3 => "ST: single step",
+                4 => "IB: input a byte from a port",
+                5 => "OB: output a byte to a port",
+                6 => "MV: move a block of memory",
+                7 => "EW: examine and change words of memory",
+                8 => "IW: input a word from a port",
+                9 => "OW: output a word to a port",
+                _ => "",
+            };
+            let reg = match d {
+                0 => "AX",
+                1 => "BX",
+                2 => "CX",
+                3 => "DX",
+                4 => "SP",
+                5 => "BP",
+                6 => "SI",
+                7 => "DI",
+                8 => "CS",
+                9 => "DS",
+                0xA => "SS",
+                0xB => "ES",
+                0xC => "IP",
+                0xD => "FL (the flags)",
+                _ => "",
+            };
+            let mut what = format!("Types the digit {c}.");
+            if !cmd.is_empty() {
+                what += &format!(" At the - prompt, starts {cmd}.");
+            }
+            if !reg.is_empty() {
+                what += &format!(" After ER or REG, picks register {reg}.");
+            }
+            return tip(&format!("Hex key {c}"), &format!("{what}\nKeyboard: {c}"));
+        }
+    };
+    tip(name, &format!("{what}\nKeyboard: {keys}"))
+}
+
 fn load_note(r: Result<loader::Loaded, String>) -> String {
     match r {
         Ok(l) => format!(
@@ -118,6 +208,17 @@ fn load_note(r: Result<loader::Loaded, String>) -> String {
 
 /// (label, command, register, key, style)
 type KeyDef = (&'static str, &'static str, &'static str, Key, &'static str);
+
+/// The keypad keys the tour lights together, besides the hex keys.
+const TOUR_FIELD: [Key; 6] = [
+    Key::Plus,
+    Key::Minus,
+    Key::Colon,
+    Key::Reg,
+    Key::Next,
+    Key::Exec,
+];
+const TOUR_SYSTEM: [Key; 2] = [Key::Reset, Key::Intr];
 
 const KEYPAD: [[KeyDef; 6]; 4] = [
     [
@@ -188,18 +289,42 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
     // ---- header bar
     let header = gtk::HeaderBar::new();
     let open_btn = gtk::Button::from_icon_name("document-open-symbolic");
-    open_btn.set_tooltip_text(Some("Load program (Intel HEX or binary)"));
+    open_btn.set_tooltip_markup(Some(&tip(
+        "Load a program",
+        "Intel HEX, or a raw binary loaded at 0000:0100. Then press GO (2) and EXEC.",
+    )));
     let power_btn = gtk::Button::from_icon_name("system-shutdown-symbolic");
-    power_btn.set_tooltip_text(Some("Power cycle (clears memory)"));
+    power_btn.set_tooltip_markup(Some(&tip(
+        "Power",
+        "Switches the SDK-86 off and on again, which clears memory and the terminal.",
+    )));
     let turbo_btn = gtk::ToggleButton::with_label("Turbo");
-    turbo_btn.set_tooltip_text(Some("Run the CPU 20x faster than 2.46 MHz"));
+    turbo_btn.set_tooltip_markup(Some(&tip(
+        "Turbo",
+        "Runs the 8086 20 times faster than its 2.46 MHz.",
+    )));
     let tty_btn = gtk::ToggleButton::with_label("TTY");
-    tty_btn.set_tooltip_text(Some("Show the serial terminal (8251A)"));
+    tty_btn.set_tooltip_markup(Some(&tip(
+        "Teletype",
+        "Shows the serial terminal, wired to the 8251A serial port.",
+    )));
     let upper_btn = gtk::ToggleButton::with_label("ABC");
     upper_btn.set_active(true);
     upper_btn.set_visible(false);
-    upper_btn.set_tooltip_text(Some("Send letters typed on the terminal as upper case"));
-    for b in [open_btn.upcast_ref::<gtk::Widget>(), power_btn.upcast_ref()] {
+    upper_btn.set_tooltip_markup(Some(&tip(
+        "Upper case",
+        "When on, letters typed or pasted into the terminal are sent as capitals.",
+    )));
+    let tour_btn = gtk::Button::with_label("?");
+    tour_btn.set_tooltip_markup(Some(&tip(
+        "Tour",
+        "A short walk through the parts of the emulator.",
+    )));
+    for b in [
+        open_btn.upcast_ref::<gtk::Widget>(),
+        power_btn.upcast_ref(),
+        tour_btn.upcast_ref(),
+    ] {
         b.set_focusable(false);
         header.pack_start(b);
     }
@@ -214,6 +339,11 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
     display.set_content_width(8 * 52 + 40 + 60);
     display.set_content_height(110);
     display.add_css_class("sdk-display");
+    display.set_tooltip_markup(Some(&tip(
+        "LED display",
+        "The left four digits show an address, the right four the data there. \
+         A running program can light the digits itself through the 8279.",
+    )));
     {
         let state = state.clone();
         display.set_draw_func(move |_, cr, w, h| {
@@ -226,6 +356,18 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
         l.add_css_class("sdk-field");
         l.set_hexpand(true);
         l.set_xalign(align);
+        let (name, what) = if text.starts_with("DATA") {
+            (
+                "Data field",
+                "The four digits above: a byte or word of memory, a register's value or a port's data.",
+            )
+        } else {
+            (
+                "Address field",
+                "The four digits above: an address offset, a port, or a register's name.",
+            )
+        };
+        l.set_tooltip_markup(Some(&tip(name, what)));
         fields.append(&l);
     }
 
@@ -258,6 +400,7 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
                 label.add_css_class(style);
             }
             label.set_cursor_from_name(Some("pointer"));
+            label.set_tooltip_markup(Some(&key_tip(key)));
             let gesture = gtk::GestureClick::new();
             {
                 let (state, label, window) = (state.clone(), label.clone(), window.clone());
@@ -288,9 +431,10 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
     crt.set_focusable(true);
     crt.set_valign(gtk::Align::Start);
     crt.add_css_class("sdk-crt");
-    crt.set_tooltip_text(Some(
-        "Serial terminal (8251A at FFF0h/FFF2h). Click to type; Ctrl+Shift+V pastes.",
-    ));
+    crt.set_tooltip_markup(Some(&tip(
+        "Serial terminal",
+        "A terminal on the 8251A serial port (FFF0H/FFF2H). Click it to type to the program; Ctrl+Shift+V pastes. Click the board to use the keypad again.",
+    )));
     crt.set_visible(false);
     {
         let state = state.clone();
@@ -351,6 +495,11 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
     status.set_xalign(0.0);
     status.set_ellipsize(gtk::pango::EllipsizeMode::End);
     status.set_max_width_chars(60);
+    status.set_tooltip_markup(Some(&tip(
+        "Status",
+        "The RAM fitted and what the 8086 is doing: in the monitor (and which command), running or halted, at CS:IP. \
+         Below, the last message.",
+    )));
 
     let left = gtk::Box::new(gtk::Orientation::Vertical, 8);
     left.append(&display);
@@ -371,7 +520,132 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
         });
         left.add_controller(click);
     }
-    window.set_child(Some(&board));
+    let (tour, tour_layer) = Tour::new(&board);
+    window.set_child(Some(&tour_layer));
+
+    // ---- the tour
+    {
+        let keys = |pick: &dyn Fn(Key) -> bool| -> Target {
+            Target::Area(
+                key_widgets
+                    .iter()
+                    .filter(|(k, _)| pick(*k))
+                    .map(|(_, w)| w.clone().upcast())
+                    .collect(),
+            )
+        };
+        let area = |ws: &[&gtk::Widget]| Target::Area(ws.iter().map(|w| (*w).clone()).collect());
+        let show = |on: bool| {
+            let b = tty_btn.clone();
+            move || b.set_active(on)
+        };
+        let (tty_open, tty_shut) = (show(true), show(false));
+        tour.set_steps(vec![
+            Step::new(
+                "Welcome to the SDK-86",
+                "This short tour shows the parts of the emulator. Use Next and Back, \
+                 or the arrow keys; Esc or \u{d7} closes it. Everything keeps working while \
+                 you read, so try things as you go.",
+                Target::Center,
+            ),
+            Step::new(
+                "The display",
+                "Eight LED digits: the address field on the left and the data field on \
+                 the right. After a reset the monitor shows a - prompt, waiting for a \
+                 command. A running program can light the digits itself through the 8279.",
+                area(&[display.upcast_ref(), fields.upcast_ref()]),
+            ),
+            Step::new(
+                "Hex keys",
+                "Type addresses and data in hex. Your keyboard's 0\u{2013}9 and A\u{2013}F do \
+                 the same.",
+                keys(&|k| matches!(k, Key::Hex(_))),
+            ),
+            Step::new(
+                "Commands",
+                "At the - prompt, keys 0\u{2013}9 start the command above them: EB and EW \
+                 change memory, ER the registers, GO runs a program, ST single steps, \
+                 IB, IW, OB and OW use ports, MV moves a block. ER and REG pick a \
+                 register by the name under its key.",
+                keys(&|k| matches!(k, Key::Hex(0..=9))),
+            ),
+            Step::new(
+                "Field keys",
+                "NEXT (,) ends a field and moves on; EXEC (.) finishes the command, and \
+                 after GO runs the program. : separates segment from offset, + and \u{2212} \
+                 add and subtract, and REG types a register's value.\n\
+                 Keyboard: comma or Space, period or Enter, :, +, - and R.",
+                keys(&|k| TOUR_FIELD.contains(&k)),
+            ),
+            Step::new(
+                "RESET and INTR",
+                "RESET restarts the 8086 in the monitor and keeps memory. INTR stops a \
+                 running program and shows where it stopped.\n\
+                 Keyboard: F12 and Esc (Esc closes this tour first).",
+                keys(&|k| TOUR_SYSTEM.contains(&k)),
+            ),
+            Step::new(
+                "Status line",
+                "How much RAM is fitted and what the 8086 is doing: in the monitor (and \
+                 which command), running or halted, at CS:IP. Below it, the last \
+                 message, such as what was just loaded.",
+                area(&[status.upcast_ref()]),
+            ),
+            Step::new(
+                "Load a program",
+                "Opens Intel HEX files, or raw binaries loaded at 0000:0100. Then press \
+                 GO (2) and EXEC (.) to run it.",
+                Target::Header(open_btn.clone().upcast()),
+            ),
+            Step::new(
+                "Power",
+                "Switches the SDK-86 off and on again, which clears memory and the terminal.",
+                Target::Header(power_btn.clone().upcast()),
+            ),
+            Step::new(
+                "Turbo",
+                "Runs the 8086 20 times faster than its 2.46 MHz.",
+                Target::Header(turbo_btn.clone().upcast()),
+            ),
+            Step::new(
+                "Serial terminal",
+                "The TTY button opens this terminal on the 8251A serial port. Click it to \
+                 type to the program; Ctrl+Shift+V pastes. Click the board to use the \
+                 keypad again.",
+                area(&[crt.upcast_ref()]),
+            )
+            .on_enter(tty_open.clone()),
+            Step::new(
+                "Upper case",
+                "Shown with the terminal. When ABC is on, letters typed or pasted into \
+                 the terminal are sent as capitals.",
+                Target::Header(upper_btn.clone().upcast()),
+            )
+            .on_enter(tty_open),
+            Step::new(
+                "Try it",
+                "At the - prompt press 0 (EB), type 200 and press NEXT (,): the display \
+                 shows the byte at 0000:0200. Type 12 and press NEXT to store it and go \
+                 on to 0201; EXEC (.) ends.\n\
+                 The ? button runs this tour again.",
+                Target::Center,
+            )
+            .on_enter(tty_shut),
+        ]);
+        // Put the terminal back as it was.
+        let before = Rc::new(Cell::new(false));
+        {
+            let (before, tty_btn) = (before.clone(), tty_btn.clone());
+            tour.connect_start(move || before.set(tty_btn.is_active()));
+        }
+        {
+            let tty_btn = tty_btn.clone();
+            tour.connect_finish(move || tty_btn.set_active(before.get()));
+        }
+        let t = tour.clone();
+        tour_btn.connect_clicked(move |_| t.start());
+        tour.take_keys(&window);
+    }
 
     // ---- physical keyboard drives the keypad
     let keys = gtk::EventControllerKey::new();
@@ -497,13 +771,16 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
 
     if let Some(port) = cfg.debug {
         let (state, turbo_btn) = (state.clone(), turbo_btn.clone());
-        let _ = &upper_btn;
+        let tour = tour.clone();
         let windows = vec![("main", window.clone().upcast::<gtk::Window>())];
         let r = debug::serve(port, windows, DEBUG_HELP, move |c| {
             if c.name == "turbo" {
                 // through the button, which updates the state itself
                 turbo_btn.set_active(c.on_off(0)?);
                 return Ok(String::new());
+            }
+            if c.name == "tour" {
+                return tour_command(&tour, c);
             }
             debug_command(&mut state.borrow_mut(), c)
         });
@@ -513,6 +790,25 @@ fn build_ui(app: &gtk::Application, cfg: &Config) {
     }
 
     window.present();
+    // The first time, the tour starts by itself.
+    tour.first_run("sdk86");
+}
+
+/// `tour [start|next|back|close]`: move through the tour, and say which
+/// step is shown.
+fn tour_command(tour: &Tour, c: &debug::Command) -> debug::Reply {
+    match c.args.first().map(|a| a.to_ascii_lowercase()).as_deref() {
+        Some("start") => tour.start(),
+        Some("next") => tour.next(),
+        Some("back") => tour.back(),
+        Some("close") => tour.close(),
+        None | Some("status") => {}
+        Some(a) => return Err(format!("tour start|next|back|close, not {a}")),
+    }
+    Ok(match tour.current() {
+        Some((i, n, title)) => format!("step {} of {n}: {title}", i + 1),
+        None => "not running".into(),
+    })
 }
 
 fn paste(window: &gtk::ApplicationWindow, state: &Rc<RefCell<State>>) {
@@ -685,7 +981,8 @@ display                  what the LEDs show, then each digit's segments
 type TEXT                send TEXT to the serial port (\\r \\n \\e \\xHH)
 screen                   the terminal's text
 load PATH[@[SEG:]OFF]    load a program
-turbo on|off             run faster";
+turbo on|off             run faster
+tour [start|next|back|close]  run the UI tour, or say which step is shown";
 
 fn key_by_name(name: &str) -> Option<Key> {
     Some(match name.to_ascii_lowercase().as_str() {
@@ -789,5 +1086,86 @@ fn debug_command(st: &mut State, c: &debug::Command) -> debug::Reply {
             if ok { Ok(note) } else { Err(note) }
         }
         _ => Err(format!("unknown command {} (try help)", c.name)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The PC key a tooltip names.
+    fn named_key(name: &str) -> gdk::Key {
+        match name {
+            "Enter" => gdk::Key::Return,
+            "Esc" => gdk::Key::Escape,
+            "Space" => gdk::Key::space,
+            "Comma" => gdk::Key::comma,
+            "Period" => gdk::Key::period,
+            "+" => gdk::Key::plus,
+            "=" => gdk::Key::equal,
+            "-" => gdk::Key::minus,
+            ":" => gdk::Key::colon,
+            ";" => gdk::Key::semicolon,
+            n if n.len() == 1 => gdk::Key::from_name(n.to_lowercase()).expect(n),
+            n => gdk::Key::from_name(n).expect(n),
+        }
+    }
+
+    #[test]
+    fn every_key_has_a_tooltip() {
+        for (r, row) in KEYPAD.iter().enumerate() {
+            for (c, &(text, cmd, reg, k, _)) in row.iter().enumerate() {
+                let t = key_tip(k);
+                let (_, plain, _) = gtk::pango::parse_markup(&t, '\0').expect(&t);
+                assert!(plain.contains("\nKeyboard: "), "{plain}");
+                // every shortcut named really presses this key
+                let shortcut = plain.rsplit("Keyboard: ").next().unwrap();
+                for name in shortcut.split(" or ").flat_map(|s| s.split(", ")) {
+                    assert_eq!(map_key(named_key(name)), Some(k), "{r},{c}: {plain}");
+                }
+                // the command and register printed on the key are explained
+                for word in [cmd, reg] {
+                    assert!(plain.contains(word), "{text}: {plain}");
+                }
+            }
+        }
+        assert!(key_tip(Key::Hex(0xB)).starts_with("<b>Hex key B</b>"));
+        assert!(key_tip(Key::Hex(2)).contains("GO: run"));
+    }
+
+    /// Where a key sits on the keypad, as (row, column).
+    fn place(key: Key) -> Option<(usize, usize)> {
+        KEYPAD.iter().enumerate().find_map(|(r, row)| {
+            row.iter()
+                .position(|&(_, _, _, k, _)| k == key)
+                .map(|c| (r, c))
+        })
+    }
+
+    #[test]
+    fn tour_groups_are_keypad_blocks() {
+        let hex: Vec<Key> = (0..16).map(Key::Hex).collect();
+        let groups: [&[Key]; 3] = [&hex, &TOUR_FIELD, &TOUR_SYSTEM];
+        for g in groups {
+            // every key is on the keypad, and the group fills a rectangle,
+            // so the lit area holds no other keys
+            let at: Vec<(usize, usize)> = g
+                .iter()
+                .map(|&k| place(k).expect("on the keypad"))
+                .collect();
+            let rows = at.iter().map(|p| p.0);
+            let cols = at.iter().map(|p| p.1);
+            let h = rows.clone().max().unwrap() - rows.min().unwrap() + 1;
+            let w = cols.clone().max().unwrap() - cols.min().unwrap() + 1;
+            assert_eq!(h * w, g.len(), "{g:?}");
+        }
+        // and every key is in one group
+        let n: usize = groups.iter().map(|g| g.len()).sum();
+        assert_eq!(n, KEYPAD.len() * KEYPAD[0].len());
+        // the command keys, 0-9, all have a command printed on them
+        for d in 0..10 {
+            let (r, c) = place(Key::Hex(d)).unwrap();
+            assert!(!KEYPAD[r][c].1.is_empty(), "{d}");
+        }
     }
 }

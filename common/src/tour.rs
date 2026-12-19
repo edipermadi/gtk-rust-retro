@@ -32,6 +32,9 @@ pub enum Target {
     Area(Vec<gtk::Widget>),
     /// A widget outside the content (in the header bar): outlined.
     Header(gtk::Widget),
+    /// Part of a widget, as (x, y, width, height) in its own coordinates:
+    /// for a drawing with several parts, such as a front panel.
+    Region(gtk::Widget, (f32, f32, f32, f32)),
 }
 
 pub struct Step {
@@ -74,8 +77,8 @@ struct Inner {
     arrow_x: Cell<Option<f32>>,
     placed: Cell<(i32, i32)>,
     outlined: RefCell<Option<gtk::Widget>>,
-    on_start: RefCell<Option<Box<dyn Fn()>>>,
-    on_finish: RefCell<Option<Box<dyn Fn()>>>,
+    on_start: RefCell<Vec<Box<dyn Fn()>>>,
+    on_finish: RefCell<Vec<Box<dyn Fn()>>>,
 }
 
 /// A tour over one window's content.
@@ -158,8 +161,8 @@ impl Tour {
             arrow_x: Cell::new(None),
             placed: Cell::new((-1, -1)),
             outlined: RefCell::new(None),
-            on_start: RefCell::new(None),
-            on_finish: RefCell::new(None),
+            on_start: RefCell::new(Vec::new()),
+            on_finish: RefCell::new(Vec::new()),
         }));
         {
             let t = tour.clone();
@@ -203,12 +206,46 @@ impl Tour {
 
     /// Run before the first step (to remember what the tour changes).
     pub fn connect_start(&self, f: impl Fn() + 'static) {
-        *self.0.on_start.borrow_mut() = Some(Box::new(f));
+        self.0.on_start.borrow_mut().push(Box::new(f));
     }
 
     /// Run when the tour ends, finished or closed.
     pub fn connect_finish(&self, f: impl Fn() + 'static) {
-        *self.0.on_finish.borrow_mut() = Some(Box::new(f));
+        self.0.on_finish.borrow_mut().push(Box::new(f));
+    }
+
+    /// While the tour is open, the arrow keys step through it and Esc
+    /// closes it, ahead of the window's own keys.
+    pub fn take_keys(&self, window: &impl IsA<gtk::Window>) {
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let t = self.clone();
+        keys.connect_key_pressed(move |_, keyval, _, _| {
+            use gtk::gdk::Key as K;
+            if !t.is_active() {
+                return glib::Propagation::Proceed;
+            }
+            match keyval {
+                K::Escape => t.close(),
+                K::Right => t.next(),
+                K::Left => t.back(),
+                _ => return glib::Propagation::Proceed,
+            }
+            glib::Propagation::Stop
+        });
+        window.as_ref().add_controller(keys);
+    }
+
+    /// Start the tour by itself the first time `machine` opens, and
+    /// remember that it has been seen once it ends. Call after the window
+    /// is shown.
+    pub fn first_run(&self, machine: &str) {
+        let name = machine.to_string();
+        self.connect_finish(move || mark_seen(&name));
+        if !seen_marker(machine).exists() {
+            let t = self.clone();
+            glib::idle_add_local_once(move || t.start());
+        }
     }
 
     pub fn is_active(&self) -> bool {
@@ -226,10 +263,10 @@ impl Tour {
         if self.0.steps.borrow().is_empty() {
             return;
         }
-        if !self.is_active()
-            && let Some(f) = &*self.0.on_start.borrow()
-        {
-            f();
+        if !self.is_active() {
+            for f in self.0.on_start.borrow().iter() {
+                f();
+            }
         }
         self.show(0);
     }
@@ -257,7 +294,7 @@ impl Tour {
         self.unoutline();
         self.0.shade.set_visible(false);
         self.0.card.set_visible(false);
-        if let Some(f) = &*self.0.on_finish.borrow() {
+        for f in self.0.on_finish.borrow().iter() {
             f();
         }
     }
@@ -311,9 +348,11 @@ impl Tour {
         // placed: take them off, or the size depends on the last place and
         // the card hops back and forth between two spots.
         let c = &t.card;
-        let (_, cw, _, _) = c.measure(gtk::Orientation::Horizontal, -1);
-        let cw = cw - c.margin_start() - c.margin_end();
-        let (_, ch, _, _) = c.measure(gtk::Orientation::Vertical, -1);
+        let (_, full_w, _, _) = c.measure(gtk::Orientation::Horizontal, -1);
+        let cw = full_w - c.margin_start() - c.margin_end();
+        // the height at the width the card gets: at its narrowest the text
+        // wraps more and the card measures taller than it's drawn
+        let (_, ch, _, _) = c.measure(gtk::Orientation::Vertical, full_w);
         let ch = ch - c.margin_top() - c.margin_bottom();
         let (cw, ch) = (cw as f32, ch as f32);
         let steps = t.steps.borrow();
@@ -322,6 +361,13 @@ impl Tour {
                 .filter(|w| w.is_visible())
                 .filter_map(|x| x.compute_bounds(&t.overlay))
                 .reduce(|a, b| a.union(&b))
+        };
+        let area = |target: &Target| match target {
+            Target::Area(ws) => bounds(ws),
+            Target::Region(widget, (x, y, rw, rh)) if widget.is_visible() => widget
+                .compute_point(&t.overlay, &graphene::Point::new(*x, *y))
+                .map(|p| graphene::Rect::new(p.x(), p.y(), *rw, *rh)),
+            _ => None,
         };
         let clamp_x = |x: f32| x.clamp(10.0, (w - cw - 10.0).max(10.0));
         let (spot, arrow, pos) = match &steps[i].target {
@@ -333,7 +379,7 @@ impl Tour {
                     .unwrap_or(w / 2.0);
                 (None, Some(x), (clamp_x(x - cw / 2.0), 18.0))
             }
-            Target::Area(ws) => match bounds(ws) {
+            Target::Area(_) | Target::Region(..) => match area(&steps[i].target) {
                 None => (None, None, ((w - cw) / 2.0, (h - ch) / 2.0)),
                 Some(r) => {
                     let r = r.inset_r(-8.0, -8.0);
